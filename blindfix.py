@@ -1248,6 +1248,8 @@ def _measure_hf_skywave_epoch() -> dict:
     """Sample an 8-point 24.8-35.5 MHz upper-HF continuum profile with automatic R820T PLL-lock gating."""
     t_utc = time.time()
     hf_pts = []
+    x_blk = np.linspace(-1.0, 1.0, 16)
+    x_core = np.linspace(-1.0, 1.0, 3200)
     # Avoid integer multiples of 16/24/32/48 MHz local oscillator harmonics
     for fm in [24.8, 25.9, 26.5, 27.185, 28.4, 29.6, 31.3, 35.5]:
         time.sleep(0.18)
@@ -1255,11 +1257,19 @@ def _measure_hf_skywave_epoch() -> dict:
         pb = psd_welch(iq, 4096)
         pdb = 10.0 * np.log10(pb + 1e-12)
         pdb_med5 = np.median(np.stack([np.roll(pdb, k) for k in (-2, -1, 0, 1, 2)], axis=0), axis=0)
-        fl = float(np.median(pdb_med5))
+        # Analyze central +/-800 kHz flat passband and remove smooth quadratic IF filter droop
+        pdb_core = pdb_med5[448:3648]
+        fl = float(np.median(pdb_core))
+        y_blk = np.percentile(pdb_core.reshape(16, 200), 25, axis=1)
+        base_curve = np.polyval(np.polyfit(x_blk, y_blk, 2), x_core)
+        detrended = pdb_core - base_curve
+        detrended -= float(np.median(detrended))
         hf_pts.append({
             "f_mhz": fm,
             "floor_db": round(fl, 2),
-            "p95_excess_db": round(float(np.percentile(pdb_med5, 95) - fl), 2),
+            "p95_excess_db": round(float(np.percentile(detrended, 95)), 2),
+            "p99_excess_db": round(float(np.percentile(detrended, 99)), 2),
+            "bins_above_6db": int(np.sum(detrended >= 6.0)),
         })
     ref_floor = float(np.median([p["floor_db"] for p in hf_pts[-4:]]))
     for p in hf_pts:
@@ -1787,7 +1797,11 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                 continue
             fm = float(b.get("f_mhz", b.get("center_mhz", 0.0)))
             if fm > 0.0:
-                triples.append((fm, fl, float(b["p95_excess_db"])))
+                ex95 = float(b["p95_excess_db"])
+                ex99 = float(b.get("p99_excess_db", ex95))
+                b6 = int(b.get("bins_above_6db", 0))
+                ex_comb = max(ex95, 0.75 * ex99 if b6 >= 6 else ex95)
+                triples.append((fm, fl, ex_comb))
         if not triples:
             return []
         hi_fl = [fl for fm, fl, _ in triples if 28.0 <= fm <= 33.0]
@@ -1814,11 +1828,11 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
         else:
             clusters.append([ep])
 
-    ll_iono = np.zeros((len(lats), len(lons)), dtype=np.float64)
     last_slope: float | None = None
     if not clusters:
         clusters = [[{"utc": time.time(), "bands": []}]]
 
+    cl_prepared = []
     for cl in clusters:
         cl_slope = None
         if len(cl) >= 2:
@@ -1832,32 +1846,51 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                 else:
                     cl_slope = (_active_hf_mean(cl[-1]) - _active_hf_mean(cl[0])) / dt_hr
                 last_slope = cl_slope
-        w_cl = 1.0 / len(cl)
+        ep_items = []
         for ep in cl:
             ts = float(ep.get("utc", time.time()))
             vb = _locked_monotone_bands(ep)
-            if not vb:
-                continue
-            muf_grid, d_muf_dt_hr, jac_muf = chapman_muf_grid(ts, lats, lons)
-            opens = [fm for fm, ex in vb if ex >= 2.2]
-            closeds = [fm for fm, ex in vb if ex < 2.2 and (not opens or fm > max(opens))]
-            if opens and closeds:
-                f_lo, f_hi = max(opens), min(closeds)
-                mu_f = 0.5 * (f_lo + f_hi)
-                sig_f = max(1.0, 0.55 * (f_hi - f_lo))
-                ll_e = -0.5 * ((muf_grid - mu_f) / sig_f) ** 2 + np.log(np.maximum(jac_muf, 0.06))
-                if cl_slope is not None:
-                    if cl_slope < -0.08:
-                        ll_e += np.where(d_muf_dt_hr < 0.0, 0.0, -6.0)
-                    elif cl_slope > +0.12:
-                        ll_e += np.where(d_muf_dt_hr > 0.0, 0.0, -6.0)
-            elif opens:
-                f_top = max(opens)
-                ll_e = np.where(muf_grid < f_top, -0.5 * ((muf_grid - f_top) / 1.5) ** 2, 0.0)
-            else:
-                f_bot = min(fm for fm, _ in vb)
-                ll_e = np.where(muf_grid > f_bot, -0.5 * ((muf_grid - f_bot) / 1.5) ** 2, 0.0)
-            ll_iono += w_cl * ll_e
+            if vb:
+                mg, dmg, jg = chapman_muf_grid(ts, lats, lons)
+                ep_items.append((vb, mg, dmg, jg))
+        cl_prepared.append((1.0 / len(cl), cl_slope, ep_items))
+
+    span_iono_hr = (float(iono_epochs[-1].get("utc", 0.0)) - float(iono_epochs[0].get("utc", 0.0))) / 3600.0 if len(iono_epochs) >= 2 else 0.0
+    s_cands = [0.85, 0.925, 1.0, 1.075, 1.15] if span_iono_hr >= 6.0 else [1.0]
+    best_s_score = -1e18
+    ll_iono = np.zeros((len(lats), len(lons)), dtype=np.float64)
+    best_s_muf = 1.0
+
+    for s_muf in s_cands:
+        ll_cand = np.zeros((len(lats), len(lons)), dtype=np.float64)
+        for w_cl, cl_slope, ep_items in cl_prepared:
+            for vb, muf_raw, d_muf_dt_hr, jac_raw in ep_items:
+                muf_grid = 9.5 + s_muf * (muf_raw - 9.5)
+                jac_muf = s_muf * jac_raw
+                opens = [fm for fm, ex in vb if ex >= 2.2]
+                closeds = [fm for fm, ex in vb if ex < 2.2 and (not opens or fm > max(opens))]
+                if opens and closeds:
+                    f_lo, f_hi = max(opens), min(closeds)
+                    mu_f = 0.5 * (f_lo + f_hi)
+                    sig_f = max(1.0, 0.55 * (f_hi - f_lo))
+                    ll_e = -0.5 * ((muf_grid - mu_f) / sig_f) ** 2 + np.log(np.maximum(jac_muf, 0.06))
+                    if cl_slope is not None:
+                        if cl_slope < -0.08:
+                            ll_e += np.where(d_muf_dt_hr < 0.0, 0.0, -6.0)
+                        elif cl_slope > +0.12:
+                            ll_e += np.where(d_muf_dt_hr > 0.0, 0.0, -6.0)
+                elif opens:
+                    f_top = max(opens)
+                    ll_e = np.where(muf_grid < f_top, -0.5 * ((muf_grid - f_top) / 1.5) ** 2, 0.0)
+                else:
+                    f_bot = min(fm for fm, _ in vb)
+                    ll_e = np.where(muf_grid > f_bot, -0.5 * ((muf_grid - f_bot) / 1.5) ** 2, 0.0)
+                ll_cand += w_cl * ll_e
+        sc_tot = float(np.max(ll_lat_1d[:, None] + ll_cand)) - 0.5 * ((s_muf - 1.0) / 0.15) ** 2
+        if sc_tot > best_s_score:
+            best_s_score = sc_tot
+            ll_iono = ll_cand
+            best_s_muf = s_muf
     muf_slope_db_hr = last_slope
 
     lat2, lon2 = lats[:, None], lons[None, :]
@@ -1899,6 +1932,7 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
     print(json.dumps({
         "leo_coplanar": leo_meta,
         "iono_epochs_used": len(iono_epochs),
+        "solar_muf_scale": round(best_s_muf, 3),
         "muf_slope_db_per_hr": (round(muf_slope_db_hr, 3) if muf_slope_db_hr is not None else None),
         "map_lat_deg": top["map_lat_deg"],
         "map_lon_deg": top["map_lon_deg"],
@@ -1999,8 +2033,11 @@ def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
                 iono_epochs.append(ep)
                 _atomic_write_json(hf_file, {"ionosphere_epochs": iono_epochs})
                 next_hf_t = max(now + 60.0, next_hf_t + hf_int_s)
-                open_fs = [b["f_mhz"] for b in ep["bands"] if b["pll_locked"] and b["p95_excess_db"] >= 2.2]
-                _log(f"Recorded HF epoch #{len(iono_epochs)}: raw_above_2.2dB={open_fs}")
+                summary = [
+                    (b["f_mhz"], b["p95_excess_db"], b.get("p99_excess_db"), b.get("bins_above_6db"))
+                    for b in ep["bands"] if b["pll_locked"] and (b["p95_excess_db"] >= 2.0 or b.get("bins_above_6db", 0) >= 6)
+                ]
+                _log(f"Recorded HF epoch #{len(iono_epochs)}: active_bands={summary}")
                 _update_solution_and_status(force_solve=False)
             except Exception as exc:
                 _log(f"HF sweep error: {exc}")
