@@ -230,12 +230,14 @@ def capture_iq(freq_hz: int, rate_hz: int, gain_db: float, seconds: float, tag: 
     nsamp = int(round(rate_hz * seconds))
     with tempfile.TemporaryDirectory(prefix="bf_iq_") as tmpdir:
         iq_path = pathlib.Path(tmpdir) / f"{tag}.iq"
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         p = subprocess.run(
             [rtl, "-d", "0", "-f", str(int(freq_hz)), "-s", str(int(rate_hz)), "-g", f"{gain_db:.1f}", "-n", str(nsamp), str(iq_path)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=seconds + 30.0,
             check=False,
+            creationflags=no_win,
         )
         t1 = time.time()
         if not iq_path.is_file() or iq_path.stat().st_size < 8192:
@@ -259,10 +261,12 @@ def measure_flipper_pilot_once(fz: FlipperCLI, sub_info: tuple[str, int, int]) -
     nfft = 131_072
     with tempfile.TemporaryDirectory(prefix="bf_pilot_") as tmpdir:
         iq_path = pathlib.Path(tmpdir) / "pilot.iq"
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         p_rtl = subprocess.Popen(
             [rtl, "-d", "0", "-f", str(f_harm_hz), "-s", str(rate), "-g", "29.7", "-n", str(int(1.4 * rate)), str(iq_path)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=no_win,
         )
         time.sleep(0.35)
         t_tx = time.time()
@@ -1972,7 +1976,9 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
         cl_prepared.append((1.0 / len(cl), cl_slope, ep_items))
 
     span_iono_hr = (float(iono_epochs[-1].get("utc", 0.0)) - float(iono_epochs[0].get("utc", 0.0))) / 3600.0 if len(iono_epochs) >= 2 else 0.0
-    has_any_hf_open = any(any(ex >= 2.2 for _, ex in vb) for _, _, ep_items in cl_prepared for vb, _, _, _ in ep_items)
+    all_ep_vbs = [vb for _, _, ep_items in cl_prepared for vb, _, _, _ in ep_items]
+    n_open_eps = sum(1 for vb in all_ep_vbs if any(ex >= 2.2 for _, ex in vb))
+    has_any_hf_open = (n_open_eps >= 2) and (n_open_eps >= 0.15 * max(1, len(all_ep_vbs)))
     if span_iono_hr >= 8.0 and not has_any_hf_open:
         s_cands = [0.58]
     elif span_iono_hr >= 6.0:
