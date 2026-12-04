@@ -7,3 +7,8 @@ captures/
 *pass*.json
 *survey*.json
 *coldstart*.json
+*diurnal*.json
+*solution*.json
+*status*.json
+*.log
+*.tmp

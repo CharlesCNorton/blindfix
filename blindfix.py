@@ -1509,6 +1509,10 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
             t0 = float(valid_passes[0][0][0])
             coplanar_clusters = [(t0, [(t - t0, f, fr) for t, f, fr in valid_passes[:2]])]
 
+        if len(coplanar_clusters) > 5:
+            top5 = sorted(coplanar_clusters, key=lambda item: sum(len(x[1]) for x in item[1]), reverse=True)[:5]
+            coplanar_clusters = sorted(top5, key=lambda item: item[0])
+
         r_e_nom = MEAN_EARTH_R_KM * 1000.0
         all_rel_passes = [p_item for _, cl_rp in coplanar_clusters for p_item in cl_rp]
         t_best_arc, f_best_arc, fr_best = max(all_rel_passes, key=lambda x: float(x[0][-1] - x[0][0]))
@@ -1805,7 +1809,7 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
 
     clusters: list[list[dict]] = []
     for ep in iono_epochs:
-        if clusters and (float(ep.get("utc", 0.0)) - float(clusters[-1][-1].get("utc", 0.0))) <= 9000.0:
+        if clusters and (float(ep.get("utc", 0.0)) - float(clusters[-1][0].get("utc", 0.0))) <= 5400.0:
             clusters[-1].append(ep)
         else:
             clusters.append([ep])
@@ -1904,6 +1908,187 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
         "hemisphere_probability": top["probability"],
         "conjugate_solutions": conjugates,
     }, indent=2))
+
+
+def _atomic_write_json(path: pathlib.Path, obj: dict) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
+    """Run an autonomous multi-hour / 24-hour blind skywave and multi-plane LEO Doppler campaign."""
+    out_dir = pathlib.Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hf_file = out_dir / "hf_diurnal.json"
+    status_file = out_dir / "campaign_status.json"
+    sol_file = out_dir / "live_solution.json"
+    log_file = out_dir / "campaign.log"
+    stop_file = out_dir / "STOP"
+
+    def _log(msg: str) -> None:
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(log_file, "a", encoding="utf-8") as lf:
+            lf.write(f"[{stamp}] {msg}\n")
+
+    iono_epochs: list[dict] = []
+    if hf_file.is_file():
+        try:
+            iono_epochs = json.loads(hf_file.read_text(encoding="utf-8")).get("ionosphere_epochs", [])
+        except Exception:
+            iono_epochs = []
+
+    t_start = time.time()
+    t_end = t_start + float(args.hours) * 3600.0
+    hf_int_s = max(300.0, float(args.hf_interval_min) * 60.0)
+    cl_int_s = max(2700.0, float(args.cluster_interval_hr) * 3600.0)
+    cl_win_s = 2520.0  # 42-minute coplanar orbital window per scheduled plane
+    f_leo = int(round(args.freq_mhz * 1e6))
+    last_ppm = float(args.ppm) if args.ppm is not None else 14.0
+
+    next_hf_t = t_start
+    cluster_idx = len({p.name.split("_")[1] for p in out_dir.glob("pass_c*_p*.json") if "_" in p.name})
+    next_cl_start = t_start
+    cl_passes_done = 0
+    cooldown_until = 0.0
+    last_solve_t = 0.0
+
+    _log(f"Started coldstart-campaign hours={args.hours} hf_min={args.hf_interval_min} cl_hr={args.cluster_interval_hr}")
+
+    def _update_solution_and_status(force_solve: bool = False) -> None:
+        nonlocal last_solve_t
+        pass_paths = sorted(out_dir.glob("pass_c*_p*.json"))
+        now_s = time.time()
+        if len(pass_paths) >= 2 and hf_file.is_file() and (force_solve or (now_s - last_solve_t) >= 1800.0):
+            try:
+                buf_s = io.StringIO()
+                with contextlib.redirect_stdout(buf_s):
+                    cmd_blind_coldstart(argparse.Namespace(survey_json=str(hf_file), passes=[str(p) for p in pass_paths]))
+                sol_obj = json.loads(buf_s.getvalue())
+                _atomic_write_json(sol_file, sol_obj)
+                last_solve_t = now_s
+                _log(
+                    f"Updated live_solution.json: passes={len(pass_paths)} hf={len(iono_epochs)} "
+                    f"map=({sol_obj.get('map_lat_deg')}, {sol_obj.get('map_lon_deg')}) "
+                    f"hemi_p={sol_obj.get('hemisphere_probability')}"
+                )
+            except Exception as exc:
+                _log(f"Solver update error: {exc}")
+        _atomic_write_json(status_file, {
+            "started_utc": round(t_start, 3),
+            "target_end_utc": round(t_end, 3),
+            "elapsed_hours": round((now_s - t_start) / 3600.0, 3),
+            "remaining_hours": round(max(0.0, t_end - now_s) / 3600.0, 3),
+            "hf_epochs_recorded": len(iono_epochs),
+            "leo_passes_recorded": len(pass_paths),
+            "clusters_completed": cluster_idx,
+            "last_ppm": round(last_ppm, 5),
+            "has_live_solution": sol_file.is_file(),
+        })
+
+    while time.time() < t_end:
+        if stop_file.exists():
+            _log("STOP file detected; exiting campaign cleanly.")
+            break
+        now = time.time()
+
+        # 1) Periodic 8-band upper-HF diurnal skywave sweep (passive SDR only)
+        if now >= next_hf_t:
+            try:
+                ep = _measure_hf_skywave_epoch()
+                iono_epochs.append(ep)
+                _atomic_write_json(hf_file, {"ionosphere_epochs": iono_epochs})
+                next_hf_t = max(now + 60.0, next_hf_t + hf_int_s)
+                open_fs = [b["f_mhz"] for b in ep["bands"] if b["pll_locked"] and b["p95_excess_db"] >= 2.2]
+                _log(f"Recorded HF epoch #{len(iono_epochs)}: raw_above_2.2dB={open_fs}")
+                _update_solution_and_status(force_solve=False)
+            except Exception as exc:
+                _log(f"HF sweep error: {exc}")
+                next_hf_t = now + 120.0
+            continue
+
+        # 2) Advance to next multi-plane orbital cluster window when current 42-min window closes or hits 3 passes
+        if now >= next_cl_start + cl_win_s or cl_passes_done >= 3:
+            if cl_passes_done > 0:
+                cluster_idx += 1
+                _update_solution_and_status(force_solve=True)
+            cl_passes_done = 0
+            while next_cl_start + cl_win_s <= now or next_cl_start <= now:
+                next_cl_start += cl_int_s
+            _log(f"Next LEO plane window #{cluster_idx} in {(next_cl_start - now) / 60.0:.1f} min")
+
+        # 3) Inside an active LEO cluster window (past post-pass cooldown), run a 4s passive L-band burst sentry
+        if next_cl_start <= now < (next_cl_start + cl_win_s) and now >= cooldown_until:
+            try:
+                iq_p, ts_p = capture_iq(f_leo, 2_048_000, 49.6, 4.0, "sentry")
+                probe_b = extract_lband_bursts(iq_p, ts_p, f_leo, 2_048_000)
+                del iq_p
+                best_snr = max((float(b["cw_snr_db"]) for b in probe_b), default=0.0)
+                if len(probe_b) >= 3 and best_snr >= 16.0:
+                    _log(f"Sentry triggered (n={len(probe_b)}, max_cw={best_snr:.1f}dB) -> capturing pass c{cluster_idx:02d}_p{cl_passes_done:02d}")
+                    lock_path: pathlib.Path | None = None
+                    pilots: list[dict] = []
+                    bursts: list[dict] = list(probe_b)
+                    try:
+                        if args.allow_tx:
+                            p_dev = find_flipper_port(args.port)
+                            if args.serial_lock_dir:
+                                ld = pathlib.Path(args.serial_lock_dir)
+                                ld.mkdir(parents=True, exist_ok=True)
+                                lock_path = ld / f"lock_{p_dev}.lock"
+                                lock_path.write_text(str(time.time()), encoding="utf-8")
+
+                            def _cap_with_fz(fz, sub):
+                                p_list = [measure_flipper_pilot_once(fz, sub)]
+                                b_list = list(probe_b)
+                                for si in range(args.segments):
+                                    time.sleep(0.18)
+                                    iq_s, ts_s = capture_iq(f_leo, 2_048_000, 49.6, args.seg_seconds, f"cp_{si}")
+                                    p_list.append(measure_flipper_pilot_once(fz, sub))
+                                    b_list.extend(extract_lband_bursts(iq_s, ts_s, f_leo, 2_048_000))
+                                    del iq_s
+                                return p_list, b_list
+
+                            pilots, bursts = with_pilot_session(True, None, p_dev, _cap_with_fz)
+                            last_ppm = float(pilots[-1]["ppm"])
+                        else:
+                            raise RuntimeError("passive_ppm_mode")
+                    except Exception as fz_exc:
+                        if str(fz_exc) != "passive_ppm_mode":
+                            _log(f"Pilot fallback to ppm={last_ppm:.4f} ({fz_exc})")
+                        pilots = [{"t": time.time(), "ppm": last_ppm}]
+                        for si in range(args.segments):
+                            time.sleep(0.18)
+                            iq_s, ts_s = capture_iq(f_leo, 2_048_000, 49.6, args.seg_seconds, f"cp_{si}")
+                            pilots.append({"t": time.time(), "ppm": last_ppm})
+                            bursts.extend(extract_lband_bursts(iq_s, ts_s, f_leo, 2_048_000))
+                            del iq_s
+                    finally:
+                        if lock_path is not None:
+                            with contextlib.suppress(Exception):
+                                lock_path.unlink()
+
+                    bursts.sort(key=lambda x: float(x["t"]))
+                    pass_out = out_dir / f"pass_c{cluster_idx:02d}_p{cl_passes_done:02d}.json"
+                    _atomic_write_json(pass_out, {"leo_arc": {"pilots": pilots, "bursts": bursts}})
+                    cl_passes_done += 1
+                    cooldown_until = time.time() + 195.0
+                    _log(f"Saved {pass_out.name}: bursts={len(bursts)} pilots={len(pilots)}")
+                    _update_solution_and_status(force_solve=(cl_passes_done >= 2))
+                    continue
+            except Exception as exc:
+                _log(f"Sentry/capture error: {exc}")
+
+        next_wake = min(t_end, next_hf_t)
+        if next_cl_start <= now < (next_cl_start + cl_win_s):
+            next_wake = min(next_wake, max(now + 22.0, cooldown_until))
+        else:
+            next_wake = min(next_wake, next_cl_start)
+        time.sleep(max(1.0, min(30.0, next_wake - time.time())))
+
+    _update_solution_and_status(force_solve=True)
+    _log("Completed coldstart-campaign.")
+    print(status_file.read_text(encoding="utf-8"))
 
 
 def cmd_selftest(_args: argparse.Namespace) -> None:
@@ -2108,6 +2293,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_bc.add_argument("--survey-json", required=True)
     p_bc.add_argument("--passes", nargs="*", default=[])
     p_bc.set_defaults(func=cmd_blind_coldstart)
+
+    p_cc = sub.add_parser("coldstart-campaign", help="Run an autonomous multi-hour / 24-hour diurnal HF and multi-plane LEO campaign.")
+    p_cc.add_argument("--out-dir", required=True)
+    p_cc.add_argument("--hours", type=float, default=24.0)
+    p_cc.add_argument("--hf-interval-min", type=float, default=30.0)
+    p_cc.add_argument("--cluster-interval-hr", type=float, default=3.0)
+    p_cc.add_argument("--freq-mhz", type=float, default=1626.25)
+    p_cc.add_argument("--segments", type=int, default=3)
+    p_cc.add_argument("--seg-seconds", type=float, default=45.0)
+    p_cc.add_argument("--allow-tx", action="store_true")
+    p_cc.add_argument("--ppm", type=float, default=None)
+    p_cc.add_argument("--serial-lock-dir", default=None)
+    p_cc.set_defaults(func=cmd_coldstart_campaign)
 
     p_tl = sub.add_parser("tle-locate", help="Blind whole-Earth two-pass Doppler geolocation against an offline TLE catalog.")
     p_tl.add_argument("pass1")

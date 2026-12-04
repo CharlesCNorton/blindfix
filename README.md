@@ -31,6 +31,7 @@ python blindfix.py selftest
 | `fit-orbit` | Fuse unknown FDMA subchannels via 2D RANSAC and invert a saved `leo-arc` JSON file at `--lat` for unconstrained spherical altitude, rotating-Earth ECI altitude, and planetary gravitational parameter `GM`. |
 | `coldstart-survey` | Record bracketed 8-point `24.8–35.5 MHz` F2 skywave ionization epochs (with PLL-lock gating) and a calibrated LEO L-band pass on the stock whip. |
 | `blind-coldstart` | Compute closed-form spherical chord and Chapman diurnal seeds, refine single-plane or multi-plane Walker `(lat, lon)` over oblate rotating WGS84 against the 24-hour spherical Chapman ODE, and report `conjugate_solutions`. |
+| `coldstart-campaign` | Run an unattended multi-hour or 24-hour diurnal HF skywave and passive-sentry-triggered multi-plane LEO Doppler campaign (`--out-dir`, `--hours 24`), updating `live_solution.json` as epochs accumulate. |
 | `tle-locate` | Solve whole-Earth observer coordinates `(lat, lon)` from two saved pass JSON files against an offline three-line TLE file `--tle`. |
 | `ephem` | Compute zenith J2000 right ascension and declination, Galactic `(l, b)`, local sidereal time, and Local Standard of Rest radial velocity. |
 | `hi-folded` | Run symmetric dual-LO frequency-switched 1,420.4058 MHz radiometry to extract Galactic 21 cm neutral hydrogen velocity profiles. |
