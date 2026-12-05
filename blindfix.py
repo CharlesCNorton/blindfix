@@ -1337,26 +1337,36 @@ def _measure_multiband_diurnal_addons() -> dict:
     }
 
     # 3) 1,090.000 MHz worldwide secondary radar 8-us preamble envelope rate (zero bits decoded, 0 false positives on 1086 MHz null)
-    time.sleep(0.15)
-    iq1090, _ = capture_iq(1_090_000_000, 2_000_000, 49.6, 8.0, "p1090")
-    mag = np.abs(iq1090).astype(np.float32)
-    del iq1090
-    med = float(np.median(mag))
-    mad = float(np.median(np.abs(mag - med))) * 1.4826 + 1e-6
-    n = len(mag) - 130
-    p_min = np.minimum.reduce([mag[0:n], mag[2 : n + 2], mag[7 : n + 7], mag[9 : n + 9]])
-    g_max = np.maximum.reduce([mag[1 : n + 1], mag[3 : n + 3], mag[4 : n + 4], mag[5 : n + 5], mag[8 : n + 8], mag[10 : n + 10]])
-    cand = np.where((p_min >= med + 4.8 * mad) & (g_max <= 0.55 * p_min))[0]
-    hits1090 = 0
-    last_i = -200
-    for idx in cand:
-        if int(idx) - last_i >= 120:
-            if float(np.mean(mag[int(idx) + 16 : int(idx) + 120])) >= med + 1.2 * mad:
-                hits1090 += 1
-                last_i = int(idx)
+    #    Four 8 s windows are summed so sparse nearby-aircraft arrivals average over 32 s instead of 8 s.
+    hits_per_win: list[int] = []
+    for wi in range(4):
+        time.sleep(0.15)
+        iq1090, _ = capture_iq(1_090_000_000, 2_000_000, 49.6, 8.0, f"p1090_{wi}")
+        mag = np.abs(iq1090).astype(np.float32)
+        del iq1090
+        med = float(np.median(mag))
+        mad = float(np.median(np.abs(mag - med))) * 1.4826 + 1e-6
+        n = len(mag) - 130
+        p_min = np.minimum.reduce([mag[0:n], mag[2 : n + 2], mag[7 : n + 7], mag[9 : n + 9]])
+        g_max = np.maximum.reduce([mag[1 : n + 1], mag[3 : n + 3], mag[4 : n + 4], mag[5 : n + 5], mag[8 : n + 8], mag[10 : n + 10]])
+        cand = np.where((p_min >= med + 4.8 * mad) & (g_max <= 0.55 * p_min))[0]
+        del p_min, g_max
+        hits_w = 0
+        last_i = -200
+        for idx in cand:
+            if int(idx) - last_i >= 120:
+                if float(np.mean(mag[int(idx) + 16 : int(idx) + 120])) >= med + 1.2 * mad:
+                    hits_w += 1
+                    last_i = int(idx)
+        del mag
+        hits_per_win.append(hits_w)
+    tot1090 = int(sum(hits_per_win))
     out["lband_1090m"] = {
-        "frames_8s": int(hits1090),
-        "rate_hz": round(hits1090 / 8.0, 3),
+        "frames_8s": int(round(tot1090 / 4.0)),
+        "frames_total": tot1090,
+        "windows_s": [8.0] * 4,
+        "frames_per_window": hits_per_win,
+        "rate_hz": round(tot1090 / 32.0, 3),
     }
     return out
 
@@ -2139,6 +2149,27 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
     }, indent=2))
 
 
+def _restart_rtl_usb_device() -> str:
+    """Restart a wedged RTL2832U (USB 0BDA:2838) through pnputil on Windows; requires an elevated token."""
+    if os.name != "nt":
+        return "skipped (non-Windows host)"
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    q = subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         "Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'USB\\VID_0BDA&PID_2838\\*' } | ForEach-Object { $_.InstanceId }"],
+        capture_output=True, text=True, creationflags=no_win, timeout=60,
+    )
+    ids = [ln.strip() for ln in q.stdout.splitlines() if ln.strip()]
+    if not ids:
+        return "no RTL2832U device present"
+    results = []
+    for dev_id in ids:
+        r = subprocess.run(["pnputil", "/restart-device", dev_id], capture_output=True, text=True, creationflags=no_win, timeout=120)
+        results.append(f"{dev_id} rc={r.returncode}")
+    time.sleep(5.0)
+    return "; ".join(results)
+
+
 def _atomic_write_json(path: pathlib.Path, obj: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2), encoding="utf-8")
@@ -2242,6 +2273,9 @@ def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
         except Exception:
             _log("Status write error: " + traceback.format_exc().replace("\n", " | "))
 
+    sdr_fail_streak = 0
+    last_usb_reset = 0.0
+
     while time.time() < t_end:
         if stop_file.exists():
             _log("STOP file detected; exiting campaign cleanly.")
@@ -2263,10 +2297,15 @@ def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
                 s137_n = ep.get("vhf_sso_137m", {}).get("moving_tracks", 0)
                 f1090_n = ep.get("lband_1090m", {}).get("frames_8s", 0)
                 _log(f"Recorded epoch #{len(iono_epochs)}: hf_active={summary} m50={m50_n} sso137={s137_n} p1090={f1090_n}")
+                sdr_fail_streak = 0
                 _update_solution_and_status(force_solve=False)
             except Exception as exc:
                 _log(f"HF sweep error: {exc}")
                 next_hf_t = now + 120.0
+                sdr_fail_streak += 1
+                if sdr_fail_streak >= 3 and (time.time() - last_usb_reset) >= 1800.0:
+                    last_usb_reset = time.time()
+                    _log(f"SDR failed {sdr_fail_streak} consecutive sweeps; restarting USB device: {_restart_rtl_usb_device()}")
             continue
 
         # 2) Advance to next multi-plane orbital cluster window when current 42-min window closes or hits 3 passes
