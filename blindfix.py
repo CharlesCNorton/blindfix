@@ -2142,7 +2142,14 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
 def _atomic_write_json(path: pathlib.Path, obj: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    for attempt in range(20):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.25)
 
 
 def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
@@ -2159,6 +2166,19 @@ def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with open(log_file, "a", encoding="utf-8") as lf:
             lf.write(f"[{stamp}] {msg}\n")
+
+    # Windowless interpreters have no stderr; keep tracebacks and fatal faults on disk
+    if sys.stderr is None or sys.stdout is None:
+        err_fh = open(out_dir / "campaign_stderr.log", "a", encoding="utf-8", buffering=1)
+        sys.stderr = err_fh
+        if sys.stdout is None:
+            sys.stdout = err_fh
+    import atexit
+    import faulthandler
+    import traceback
+    with contextlib.suppress(Exception):
+        faulthandler.enable(file=sys.stderr, all_threads=True)
+    atexit.register(lambda: _log(f"Interpreter exit (pid={os.getpid()})"))
 
     iono_epochs: list[dict] = []
     if hf_file.is_file():
@@ -2207,17 +2227,20 @@ def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
                 )
             except Exception as exc:
                 _log(f"Solver update error: {exc}")
-        _atomic_write_json(status_file, {
-            "started_utc": round(t_start, 3),
-            "target_end_utc": round(t_end, 3),
-            "elapsed_hours": round((now_s - t_start) / 3600.0, 3),
-            "remaining_hours": round(max(0.0, t_end - now_s) / 3600.0, 3),
-            "hf_epochs_recorded": len(iono_epochs),
-            "leo_passes_recorded": len(pass_paths),
-            "clusters_completed": cluster_idx,
-            "last_ppm": round(last_ppm, 5),
-            "has_live_solution": sol_file.is_file(),
-        })
+        try:
+            _atomic_write_json(status_file, {
+                "started_utc": round(t_start, 3),
+                "target_end_utc": round(t_end, 3),
+                "elapsed_hours": round((time.time() - t_start) / 3600.0, 3),
+                "remaining_hours": round(max(0.0, t_end - time.time()) / 3600.0, 3),
+                "hf_epochs_recorded": len(iono_epochs),
+                "leo_passes_recorded": len(pass_paths),
+                "clusters_completed": cluster_idx,
+                "last_ppm": round(last_ppm, 5),
+                "has_live_solution": sol_file.is_file(),
+            })
+        except Exception:
+            _log("Status write error: " + traceback.format_exc().replace("\n", " | "))
 
     while time.time() < t_end:
         if stop_file.exists():
@@ -2327,7 +2350,8 @@ def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
 
     _update_solution_and_status(force_solve=True)
     _log("Completed coldstart-campaign.")
-    print(status_file.read_text(encoding="utf-8"))
+    with contextlib.suppress(Exception):
+        print(status_file.read_text(encoding="utf-8"))
 
 
 def cmd_selftest(_args: argparse.Namespace) -> None:
