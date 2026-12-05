@@ -1918,6 +1918,8 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
             fm = float(b.get("f_mhz", b.get("center_mhz", 0.0)))
             if fm > 0.0:
                 ex95 = float(b["p95_excess_db"])
+                if "bins_above_6db" in b and int(b["bins_above_6db"]) == 0:
+                    ex95 = min(ex95, 1.5)
                 ex99 = float(b.get("p99_excess_db", ex95))
                 b6 = int(b.get("bins_above_6db", 0))
                 ex_comb = max(ex95, 0.75 * ex99 if b6 >= 6 else ex95)
@@ -1934,6 +1936,12 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                     nxt_closed = (i + 1 >= len(cleaned)) or (cleaned[i + 1][1] < 1.9)
                     if nxt_closed:
                         cleaned[i] = (cleaned[i][0], cleaned[i - 1][1])
+            cutoff_seen = False
+            for i in range(2, len(cleaned)):
+                if cleaned[i - 2][1] < 1.85 and cleaned[i - 1][1] < 1.85:
+                    cutoff_seen = True
+                if cutoff_seen and cleaned[i][1] >= 1.85:
+                    cleaned[i] = (cleaned[i][0], 1.5)
             valid = cleaned
         return valid
 
