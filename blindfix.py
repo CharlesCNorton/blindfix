@@ -49,6 +49,7 @@ WGS84_A = 6_378_137.0
 WGS84_F = 1.0 / 298.257223563
 WGS84_E2 = WGS84_F * (2.0 - WGS84_F)
 WGS84_J2 = 1.08262668e-3
+WGS84_J3 = -2.53265648e-6
 MEAN_EARTH_R_KM = 6_371.0
 THERMOSPHERE_EUV_KM = 160.0
 F2_PEAK_KM = 290.0
@@ -674,6 +675,7 @@ def eci_rotating_doppler(
     alt_m: float = 0.0,
     inc_deg: float = 86.4,
     gm_val: float = GM_EARTH,
+    ecc_frozen: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     lat = math.radians(lat_deg)
     n_curv = WGS84_A / math.sqrt(1.0 - WGS84_E2 * math.sin(lat) ** 2)
@@ -695,13 +697,25 @@ def eci_rotating_doppler(
 
     cu, su = np.cos(u), np.sin(u)
     co, so = np.cos(raan_t), np.sin(raan_t)
-    xs = r_orb * (co * cu - so * su * ci)
-    ys = r_orb * (so * cu + co * su * ci)
-    zs = r_orb * (su * si)
-    vt = r_orb * om_u
-    vxs = vt * (-co * su - so * cu * ci) - raan_dot * ys
-    vys = vt * (-so * su + co * cu * ci) + raan_dot * xs
-    vzs = vt * (cu * si)
+    if ecc_frozen == 0.0:
+        xs = r_orb * (co * cu - so * su * ci)
+        ys = r_orb * (so * cu + co * su * ci)
+        zs = r_orb * (su * si)
+        vt = r_orb * om_u
+        vxs = vt * (-co * su - so * cu * ci) - raan_dot * ys
+        vys = vt * (-so * su + co * cu * ci) + raan_dot * xs
+        vzs = vt * (cu * si)
+    else:
+        # J3 pear-shaped Earth frozen eccentricity (argp = +pi/2 over North Pole): r = r_orb*(1 - e*sin u)
+        er_x, er_y, er_z = co * cu - so * su * ci, so * cu + co * su * ci, su * si
+        et_x, et_y, et_z = -co * su - so * cu * ci, -so * su + co * cu * ci, cu * si
+        r_ef = r_orb * (1.0 - ecc_frozen * su)
+        vr_ef = -r_orb * om_u * ecc_frozen * cu
+        vt_ef = r_orb * om_u * (1.0 + ecc_frozen * su)
+        xs, ys, zs = r_ef * er_x, r_ef * er_y, r_ef * er_z
+        vxs = vr_ef * er_x + vt_ef * et_x - raan_dot * ys
+        vys = vr_ef * er_y + vt_ef * et_y + raan_dot * xs
+        vzs = vr_ef * er_z + vt_ef * et_z
 
     th = OMEGA_EARTH * t
     ct, st = np.cos(th), np.sin(th)
@@ -1288,8 +1302,9 @@ def _measure_multiband_diurnal_addons() -> dict:
         "max_ping_db": round(float(np.max(frame_peaks50)), 2),
     }
 
-    # 2) 137.500 MHz unclipped (25.4 dB gain) sun-synchronous satellite moving-Doppler detector
+    # 2) 137.500 MHz unclipped (25.4 dB gain) sun-synchronous satellite moving-Doppler detector + full S-curve capture
     time.sleep(0.15)
+    t_137_0 = time.time()
     iq137, _ = capture_iq(137_500_000, 2_048_000, 25.4, 5.0, "s137")
     n_t137, nfft137 = 10, 32768
     df_bin137 = 2_048_000.0 / nfft137  # 62.5 Hz
@@ -1302,21 +1317,19 @@ def _measure_multiband_diurnal_addons() -> dict:
         p = (np.abs(np.fft.fftshift(np.fft.fft(seg[: ns * nfft137].reshape(ns, nfft137) * win137, axis=1), axes=1)) ** 2).mean(axis=0)
         p[nfft137 // 2 - 3 : nfft137 // 2 + 4] = np.median(p)
         pdb = 10.0 * np.log10(p + 1e-12)
-        # Coarse 64-bin block median baseline
         blk_med = np.repeat(np.median(pdb.reshape(512, 64), axis=1), 64)
         snr_mat137[ti] = pdb - blk_med
     del iq137
-    # Search inner +/-600 kHz (136.9-138.1 MHz) for carriers drifting at LEO VHF rates [-42, -3.5] Hz/s
     c0_bin, c1_bin = nfft137 // 2 - 9600, nfft137 // 2 + 9600
     seed_bins = np.where(snr_mat137[0, c0_bin:c1_bin] >= 8.5)[0] + c0_bin
     moving_tracks = 0
     best_137_snr = 0.0
     best_137_rate = 0.0
+    best_137_bin = -1
     used_b = -100
     for sb in seed_bins:
         if sb - used_b < 8:
             continue
-        # Stationary veto: if the exact same bin stays loud across all 5s, it is a terrestrial spur
         if float(np.median(snr_mat137[:, sb])) >= float(snr_mat137[0, sb]) - 1.5:
             continue
         for rate_hz_s in np.linspace(-42.0, -4.0, 20):
@@ -1327,23 +1340,67 @@ def _measure_multiband_diurnal_addons() -> dict:
                 if m_snr > best_137_snr:
                     best_137_snr = m_snr
                     best_137_rate = float(rate_hz_s)
+                    best_137_bin = int(sb)
                 moving_tracks += 1
                 used_b = int(sb)
                 break
-    out["vhf_sso_137m"] = {
+    sso_info: dict = {
         "moving_tracks": int(moving_tracks),
         "best_snr_db": round(best_137_snr, 2),
         "df_dt_hz_s": round(best_137_rate, 2),
     }
+    # When a moving 137 MHz LEO carrier is overhead, capture a 50s follow-on S-curve to invert its SSO node!
+    if moving_tracks >= 1 and best_137_snr >= 8.2 and best_137_bin >= 0:
+        arc_ts, arc_fs = [], []
+        f_grid137 = 137_500_000.0 + np.fft.fftshift(np.fft.fftfreq(nfft137, 1.0 / 2_048_000.0))
+        cur_f_est = float(f_grid137[best_137_bin]) + best_137_rate * 5.0
+        for seg_idx in range(2):
+            time.sleep(0.12)
+            iq_ext, ts_ext = capture_iq(137_500_000, 2_048_000, 25.4, 25.0, f"s137_ext{seg_idx}")
+            n_sub = 25
+            ch_e = len(iq_ext) // n_sub
+            for si in range(n_sub):
+                t_m = ts_ext + (si + 0.5) * 1.0
+                dt_e = t_m - (t_137_0 + 5.0)
+                f_pred = cur_f_est + best_137_rate * dt_e
+                b_center = int(np.argmin(np.abs(f_grid137 - f_pred)))
+                if 25 <= b_center < nfft137 - 25:
+                    sl = iq_ext[si * ch_e : (si + 1) * ch_e]
+                    ns_e = len(sl) // nfft137
+                    pe = (np.abs(np.fft.fftshift(np.fft.fft(sl[: ns_e * nfft137].reshape(ns_e, nfft137) * win137, axis=1), axes=1)) ** 2).mean(axis=0)
+                    loc_w = pe[b_center - 16 : b_center + 17]
+                    med_w = float(np.median(pe[max(0, b_center - 96) : min(nfft137, b_center + 97)])) + 1e-18
+                    pk_l = int(np.argmax(loc_w))
+                    snr_l = 10.0 * math.log10(float(loc_w[pk_l]) / med_w + 1e-18)
+                    if snr_l >= 7.5:
+                        b_pk = b_center - 16 + pk_l
+                        y0 = math.log(float(pe[b_pk - 1]) + 1e-18)
+                        y1 = math.log(float(pe[b_pk]) + 1e-18)
+                        y2 = math.log(float(pe[b_pk + 1]) + 1e-18)
+                        den = y0 - 2.0 * y1 + y2
+                        dlt = 0.5 * (y0 - y2) / den if abs(den) > 1e-12 else 0.0
+                        arc_ts.append(round(t_m, 3))
+                        arc_fs.append(round(float(f_grid137[b_pk]) + dlt * df_bin137, 2))
+            del iq_ext
+        if len(arc_ts) >= 12 and (arc_fs[-1] - arc_fs[0]) < -120.0:
+            sso_info["sso_arc"] = {"t_utc": arc_ts, "f_hz": arc_fs}
+    out["vhf_sso_137m"] = sso_info
 
-    # 3) 1,090.000 MHz worldwide secondary radar 8-us preamble envelope rate (zero bits decoded, 0 false positives on 1086 MHz null)
-    #    Four 8 s windows are summed so sparse nearby-aircraft arrivals average over 32 s instead of 8 s.
+    # 3) 1,090.000 MHz worldwide secondary radar: 32s sub-window occupancy + Wick 4th-order cumulant k4 = <r^4>/<r^2>^2 - 2
     hits_per_win: list[int] = []
+    active_1s_total = 0
+    k4_all_blocks: list[np.ndarray] = []
     for wi in range(4):
         time.sleep(0.15)
         iq1090, _ = capture_iq(1_090_000_000, 2_000_000, 49.6, 8.0, f"p1090_{wi}")
         mag = np.abs(iq1090).astype(np.float32)
         del iq1090
+        # Campbell shot-noise / Wick thermal cumulant across 1-ms (2,000-sample) blocks
+        n_1ms = len(mag) // 2000
+        if n_1ms >= 100:
+            p2_blk = (mag[: n_1ms * 2000].astype(np.float64) ** 2).reshape(n_1ms, 2000)
+            k4_b = np.mean(p2_blk * p2_blk, axis=1) / (np.mean(p2_blk, axis=1) ** 2 + 1e-18) - 2.0
+            k4_all_blocks.append(k4_b)
         med = float(np.median(mag))
         mad = float(np.median(np.abs(mag - med))) * 1.4826 + 1e-6
         n = len(mag) - 130
@@ -1352,21 +1409,47 @@ def _measure_multiband_diurnal_addons() -> dict:
         cand = np.where((p_min >= med + 4.8 * mad) & (g_max <= 0.55 * p_min))[0]
         del p_min, g_max
         hits_w = 0
+        sec_seen: set[int] = set()
         last_i = -200
         for idx in cand:
             if int(idx) - last_i >= 120:
                 if float(np.mean(mag[int(idx) + 16 : int(idx) + 120])) >= med + 1.2 * mad:
                     hits_w += 1
                     last_i = int(idx)
+                    sec_seen.add(min(7, int(idx) // 2_000_000))
         del mag
+        active_1s_total += len(sec_seen)
         hits_per_win.append(hits_w)
     tot1090 = int(sum(hits_per_win))
+    k4_cat = np.concatenate(k4_all_blocks) if k4_all_blocks else np.zeros(1)
     out["lband_1090m"] = {
         "frames_8s": int(round(tot1090 / 4.0)),
         "frames_total": tot1090,
         "windows_s": [8.0] * 4,
         "frames_per_window": hits_per_win,
+        "active_secs_32s": int(active_1s_total),
+        "wick_k4_p75": round(float(np.percentile(k4_cat, 75)), 5),
+        "wick_k4_p90": round(float(np.percentile(k4_cat, 90)), 5),
         "rate_hz": round(tot1090 / 32.0, 3),
+    }
+
+    # 4) Dual-band Dicke-ratio Galactic synchrotron sidereal drift scan (49.0 MHz vs 446.5 MHz on same R820T die)
+    time.sleep(0.12)
+    iq49, _ = capture_iq(49_000_000, 2_048_000, 40.2, 1.3, "gal49")
+    pb49 = 10.0 * np.log10(psd_welch(iq49, 4096) + 1e-12)
+    del iq49
+    med49 = np.median(np.stack([np.roll(pb49, k) for k in (-2, -1, 0, 1, 2)], axis=0), axis=0)[448:3648]
+    fl49 = float(np.percentile(med49, 20))
+    time.sleep(0.10)
+    iq446, _ = capture_iq(446_500_000, 2_048_000, 40.2, 1.3, "gal446")
+    pb446 = 10.0 * np.log10(psd_welch(iq446, 4096) + 1e-12)
+    del iq446
+    med446 = np.median(np.stack([np.roll(pb446, k) for k in (-2, -1, 0, 1, 2)], axis=0), axis=0)[448:3648]
+    fl446 = float(np.percentile(med446, 20))
+    out["galactic_dicke"] = {
+        "fl_49_db": round(fl49, 3),
+        "fl_446_db": round(fl446, 3),
+        "diff_db": round(fl49 - fl446, 3),
     }
     return out
 
@@ -1625,37 +1708,17 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
         iono_epochs.extend(_extract_iono_epochs_from_file(fp))
     iono_epochs.sort(key=lambda e: float(e.get("utc", 0.0)))
 
-    lats = np.linspace(-80.0, 80.0, 321)
+    lats = np.linspace(-80.0, 80.0, 641)
     lons = np.linspace(-180.0, 179.5, 720)
     f_ref = valid_passes[0][2] if valid_passes else 1_626_416_666.67
 
-    # 1) Almanac-free Multi-Plane Walker Constellation |latitude| log-likelihood (free inc, free h, free N_pearls; zero geographic priors)
+    # 1) Almanac-free Multi-Plane Walker Constellation |latitude| + J3 hemisphere log-likelihood
     ll_lat_1d = np.zeros_like(lats)
+    ll_j3_hemi = np.zeros_like(lats)
     leo_meta: dict = {"used_passes": 0, "clusters_used": 0}
     if len(valid_passes) >= 2:
-        raw_clusters: list[list[tuple[np.ndarray, np.ndarray, float]]] = []
-        for vp in valid_passes:
-            if raw_clusters and float(vp[0][0] - raw_clusters[-1][0][0][0]) <= 4200.0:
-                raw_clusters[-1].append(vp)
-            else:
-                raw_clusters.append([vp])
-
-        coplanar_clusters: list[tuple[float, list[tuple[np.ndarray, np.ndarray, float]]]] = []
-        for cl_p in raw_clusters:
-            if len(cl_p) >= 2:
-                tc0 = float(cl_p[0][0][0])
-                coplanar_clusters.append((tc0, [(t - tc0, f, fr) for t, f, fr in cl_p]))
-        if not coplanar_clusters:
-            t0 = float(valid_passes[0][0][0])
-            coplanar_clusters = [(t0, [(t - t0, f, fr) for t, f, fr in valid_passes[:2]])]
-
-        if len(coplanar_clusters) > 5:
-            top5 = sorted(coplanar_clusters, key=lambda item: sum(len(x[1]) for x in item[1]), reverse=True)[:5]
-            coplanar_clusters = sorted(top5, key=lambda item: item[0])
-
         r_e_nom = MEAN_EARTH_R_KM * 1000.0
-        all_rel_passes = [p_item for _, cl_rp in coplanar_clusters for p_item in cl_rp]
-        t_best_arc, f_best_arc, fr_best = max(all_rel_passes, key=lambda x: float(x[0][-1] - x[0][0]))
+        t_best_arc, f_best_arc, fr_best = max(valid_passes, key=lambda x: float(x[0][-1] - x[0][0]))
         t_b0 = t_best_arc - t_best_arc[0]
 
         def _sph_seed(p: np.ndarray) -> np.ndarray:
@@ -1679,6 +1742,63 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
         a_seed = WGS84_A + h_seed * 1000.0
         n_bar_seed = math.sqrt(GM_EARTH / (a_seed ** 3))
         gam_seed = 0.5 * WGS84_J2 * ((WGS84_A / a_seed) ** 2)
+
+        raw_clusters: list[list[tuple[np.ndarray, np.ndarray, float]]] = []
+        for vp in valid_passes:
+            if raw_clusters and float(vp[0][0] - raw_clusters[-1][0][0][0]) <= 4200.0:
+                raw_clusters[-1].append(vp)
+            else:
+                raw_clusters.append([vp])
+
+        # De-mix windows where ascending and descending planes overlap inside the same 70-min window
+        def _single_pass_branch(vp: tuple[np.ndarray, np.ndarray, float]) -> tuple[int, float, float]:
+            tk0 = vp[0] - vp[0][0]
+            fk0, fr0 = vp[1], vp[2]
+            lr_p, ir_p = math.radians(38.0), math.radians(86.0)
+            lam_p = math.asin(math.tan(lr_p) / math.tan(ir_p))
+            u_p = math.atan2(math.cos(lr_p) * math.cos(ir_p) * math.sin(lam_p) + math.sin(lr_p) * math.sin(ir_p), math.cos(lr_p) * math.cos(lam_p))
+            rms_br = []
+            for br_i in (0, 1):
+                rc_p = -lam_p if br_i == 0 else math.pi + lam_p
+                us_p = u_p if br_i == 0 else math.pi - u_p
+
+                def _sp_res(x: np.ndarray) -> np.ndarray:
+                    fp = eci_rotating_doppler(tk0, float(x[1]), float(x[0]), h_seed, 0.0, fr0, 38.0, inc_deg=86.0)[0]
+                    d = fp - fk0
+                    return d - np.mean(d)
+
+                sol_p = solve_nls(_sp_res, np.array([rc_p, us_p]), [rc_p - 0.65, -2.0 * np.pi], [rc_p + 0.65, 2.0 * np.pi], max_nfev=35)
+                rms_br.append(float(np.sqrt(np.mean(sol_p.fun ** 2))))
+            win_b = 0 if rms_br[0] <= rms_br[1] else 1
+            return win_b, rms_br[win_b], rms_br[1 - win_b]
+
+        coplanar_clusters: list[tuple[float, list[tuple[np.ndarray, np.ndarray, float]]]] = []
+        for cl_p in raw_clusters:
+            if len(cl_p) == 2:
+                tc0 = float(cl_p[0][0][0])
+                coplanar_clusters.append((tc0, [(t - tc0, f, fr) for t, f, fr in cl_p]))
+            elif len(cl_p) >= 3:
+                tags = [_single_pass_branch(vp) for vp in cl_p]
+                g0 = [vp for vp, tg in zip(cl_p, tags) if tg[0] == 0]
+                g1 = [vp for vp, tg in zip(cl_p, tags) if tg[0] == 1]
+                confident_split = all(tg[1] < 0.85 * tg[2] for tg in tags)
+                if confident_split and len(g0) >= 2 and len(g1) >= 2:
+                    for grp in (g0, g1):
+                        tc0 = float(grp[0][0][0])
+                        coplanar_clusters.append((tc0, [(t - tc0, f, fr) for t, f, fr in grp]))
+                elif confident_split and len(g0) >= 2 and len(g1) == 1:
+                    tc0 = float(g0[0][0][0])
+                    coplanar_clusters.append((tc0, [(t - tc0, f, fr) for t, f, fr in g0]))
+                elif confident_split and len(g1) >= 2 and len(g0) == 1:
+                    tc0 = float(g1[0][0][0])
+                    coplanar_clusters.append((tc0, [(t - tc0, f, fr) for t, f, fr in g1]))
+                else:
+                    tc0 = float(cl_p[0][0][0])
+                    coplanar_clusters.append((tc0, [(t - tc0, f, fr) for t, f, fr in cl_p]))
+        coplanar_clusters.sort(key=lambda item: item[0])
+        if not coplanar_clusters:
+            t0 = float(valid_passes[0][0][0])
+            coplanar_clusters = [(t0, [(t - t0, f, fr) for t, f, fr in valid_passes[:2]])]
 
         cf_per_cluster = [closed_form_coldstart_seed(cl_rp, h_seed, iono_epochs) for _, cl_rp in coplanar_clusters]
         if len(cf_per_cluster) == 1:
@@ -1805,6 +1925,34 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                 for _, cl_rp in coplanar_clusters
             ]
             cl_mins = [min(c_grid, key=lambda x: x[1]) for c_grid in per_cl_coarse]
+
+            # Filter out residual mixed/corrupted clusters (rms > 85 Hz) and balance ascending vs descending planes
+            cl_qual = []
+            for idx_q, ((tc_q, cl_rp), cm) in enumerate(zip(coplanar_clusters, cl_mins)):
+                nt_q = sum(len(x[1]) for x in cl_rp)
+                rms_q = math.sqrt(cm[1] / max(1, nt_q))
+                cl_qual.append((rms_q, idx_q, int(cm[5])))
+            good_idx = [idx_q for rms_q, idx_q, _ in cl_qual if rms_q <= 85.0]
+            if len(good_idx) < 2:
+                good_idx = [idx_q for _, idx_q, _ in sorted(cl_qual)[:2]]
+            if len(good_idx) > 6:
+                asc_g = [idx_q for _, idx_q, br_q in sorted(cl_qual) if idx_q in good_idx and br_q == 0]
+                dsc_g = [idx_q for _, idx_q, br_q in sorted(cl_qual) if idx_q in good_idx and br_q == 1]
+                picked = asc_g[:3] + dsc_g[:3]
+                if len(picked) < 6:
+                    for _, idx_q, _ in sorted(cl_qual):
+                        if idx_q in good_idx and idx_q not in picked:
+                            picked.append(idx_q)
+                        if len(picked) >= 6:
+                            break
+                good_idx = sorted(picked)
+            else:
+                good_idx = sorted(good_idx)
+
+            coplanar_clusters = [coplanar_clusters[i] for i in good_idx]
+            per_cl_coarse = [per_cl_coarse[i] for i in good_idx]
+            cl_mins = [cl_mins[i] for i in good_idx]
+
             sig2_cl = []
             for (_, cl_rp), cm in zip(coplanar_clusters, cl_mins):
                 nt_c = sum(len(x[1]) for x in cl_rp)
@@ -1823,7 +1971,7 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
             pk_c = min(coarse_chi2, key=lambda x: x[1])[0]
             near_pearls = sorted({max(8, win_n - 1), win_n, min(16, win_n + 1)})
 
-            def _eval_joint_multiplane(lv: float) -> tuple[float, int, float, float, list[float], float]:
+            def _eval_joint_multiplane(lv: float, marginalize_sk: bool = False) -> tuple[float, int, float, float, list[float], float]:
                 lr = math.radians(lv)
                 best_j = (1e18, win_n, win_h, win_inc, [0.0] * len(coplanar_clusters), 1e18)
                 inc_r0 = math.radians(win_inc)
@@ -1843,11 +1991,10 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                     du_per_cl = []
                     for c_i, (_, cl_rp) in enumerate(coplanar_clusters):
                         du_per_cl.append(_cluster_du_list(cl_rp, n_cand, inc_r0))
-                        t_fm = float(np.median(cl_rp[0][0]))
                         if win_brs[c_i] == 0:
-                            rc_i, us_i = -lam0_asc + OMEGA_EARTH * t_fm, u0_asc - n_bar_seed * t_fm
+                            rc_i, us_i = -lam0_asc, u0_asc
                         else:
-                            rc_i, us_i = math.pi + lam0_asc + OMEGA_EARTH * t_fm, (math.pi - u0_asc) - n_bar_seed * t_fm
+                            rc_i, us_i = math.pi + lam0_asc, math.pi - u0_asc
                         x0_j.extend([rc_i, us_i])
                         lo_j.extend([rc_i - 0.75, -2.0 * np.pi])
                         hi_j.extend([rc_i + 0.75, 2.0 * np.pi])
@@ -1866,8 +2013,44 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                         return np.concatenate(out_c)
 
                     sol_j = solve_nls(_joint_mp_res, np.array(x0_j), lo_j, hi_j, max_nfev=85)
-                    chi2_v = float(np.sum(sol_j.fun ** 2))
-                    if chi2_v < best_j[0]:
+                    hv_opt, iv_opt = float(sol_j.x[0]), float(sol_j.x[1])
+                    raans_opt = [float(sol_j.x[2 + 2 * c_i]) for c_i in range(len(coplanar_clusters))]
+
+                    if marginalize_sk:
+                        # Block-diagonal Bayesian marginalization over +/-0.07 deg satellite station-keeping boxes
+                        chi2_v = 0.0
+                        raw_ss_sum = 0.0
+                        raans_sk = []
+                        for c_i, (_, cl_rp) in enumerate(coplanar_clusters):
+                            rv0, uv0 = float(sol_j.x[2 + 2 * c_i]), float(sol_j.x[3 + 2 * c_i])
+                            m_ex = len(cl_rp) - 1
+                            inv_sig = 1.0 / math.sqrt(sig2_cl[c_i])
+
+                            def _cl_sk_res(psk: np.ndarray) -> np.ndarray:
+                                r_c, u_c = float(psk[0]), float(psk[1])
+                                pts_c = []
+                                for k_i, ((tk, fk, fr_k), duk) in enumerate(zip(cl_rp, du_per_cl[c_i])):
+                                    d_sk = 0.0 if k_i == 0 else float(psk[1 + k_i])
+                                    fp0 = eci_rotating_doppler(tk, u_c + duk + d_sk, r_c, hv_opt, 0.0, fr_k, lv, 0.0, inc_deg=iv_opt)[0]
+                                    diff = fp0 - fk
+                                    pts_c.append((diff - np.mean(diff)) * inv_sig)
+                                pen_sk = (psk[2:] / 0.0012) * (25.0 * inv_sig)
+                                return np.concatenate([*pts_c, pen_sk])
+
+                            sol_sk = solve_nls(
+                                _cl_sk_res,
+                                np.array([rv0, uv0, *([0.0] * m_ex)]),
+                                [rv0 - 0.4, -2.0 * np.pi, *([-0.0045] * m_ex)],
+                                [rv0 + 0.4, 2.0 * np.pi, *([+0.0045] * m_ex)],
+                                max_nfev=50,
+                            )
+                            n_pts_c = sum(len(x[1]) for x in cl_rp)
+                            chi2_v += float(np.sum(sol_sk.fun ** 2))
+                            raw_ss_sum += float(np.sum((sol_sk.fun[:n_pts_c] ** 2) * sig2_cl[c_i]))
+                            raans_sk.append(float(sol_sk.x[0]))
+                        raans_opt = raans_sk
+                    else:
+                        chi2_v = float(np.sum(sol_j.fun ** 2))
                         raw_ss_sum = 0.0
                         idx_off = 0
                         for c_i, (_, cl_rp) in enumerate(coplanar_clusters):
@@ -1875,25 +2058,73 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                             seg_f = sol_j.fun[idx_off : idx_off + n_pts_c]
                             raw_ss_sum += float(np.sum((seg_f ** 2) * sig2_cl[c_i]))
                             idx_off += n_pts_c
-                        raans_opt = [float(sol_j.x[2 + 2 * c_i]) for c_i in range(len(coplanar_clusters))]
-                        best_j = (chi2_v, n_cand, float(sol_j.x[0]), float(sol_j.x[1]), raans_opt, raw_ss_sum)
+
+                    if chi2_v < best_j[0]:
+                        best_j = (chi2_v, n_cand, hv_opt, iv_opt, raans_opt, raw_ss_sum)
                 return best_j
 
-            med_j = [(float(lv), *_eval_joint_multiplane(float(lv))) for lv in np.arange(max(1.0, pk_c - 7.0), min(80.0, pk_c + 7.5), 1.0)]
+            med_j = [(float(lv), *_eval_joint_multiplane(float(lv), False)) for lv in np.arange(max(1.0, pk_c - 6.0), min(80.0, pk_c + 6.5), 1.0)]
             pk_m = min(med_j, key=lambda x: x[1])[0]
-            fine_j = [(float(lv), *_eval_joint_multiplane(float(lv))) for lv in np.arange(max(0.5, pk_m - 2.5), min(80.0, pk_m + 2.75), 0.5)]
-            coarse_j_pts = [(lv_c, ch_c, win_n, win_h, win_inc, [0.0] * len(coplanar_clusters), ch_c * sig2_cl[0]) for lv_c, ch_c in coarse_chi2]
-            merged_j = sorted({round(r[0], 2): r for r in (coarse_j_pts + med_j + fine_j)}.values(), key=lambda x: x[0])
-            lat_p = np.array([r[0] for r in merged_j])
-            chi2_p = np.array([r[1] for r in merged_j])
-            best_rj = min(merged_j, key=lambda x: x[1])
-            ll_lat_1d = np.interp(np.abs(lats), lat_p, -0.5 * (chi2_p - best_rj[1]))
+            fine_j = [(float(lv), *_eval_joint_multiplane(float(lv), True)) for lv in np.arange(max(0.5, pk_m - 2.0), min(80.0, pk_m + 2.25), 0.25)]
+            best_rj = min(fine_j, key=lambda x: x[1])
+            lat_p = np.array([r[0] for r in fine_j])
+            chi2_p = np.array([r[1] for r in fine_j])
+            ll_lat_1d = np.interp(np.abs(lats), lat_p, -0.5 * (chi2_p - best_rj[1]), left=-250.0, right=-250.0)
+
+            # Parabolic vertex refinement of best_abs_lat_deg
+            idx_b = int(np.argmin(chi2_p))
+            best_lat_cont = float(best_rj[0])
+            if 0 < idx_b < len(chi2_p) - 1:
+                y0_p, y1_p, y2_p = float(chi2_p[idx_b - 1]), float(chi2_p[idx_b]), float(chi2_p[idx_b + 1])
+                den_p = y0_p - 2.0 * y1_p + y2_p
+                if den_p > 1e-9:
+                    best_lat_cont = float(lat_p[idx_b]) + 0.25 * 0.5 * (y0_p - y2_p) / den_p
+
+            # J3 pear-shaped Earth frozen-perigee (argp = +90 deg over North Pole) hemisphere symmetry breaking
+            a_opt = WGS84_A + best_rj[3] * 1000.0
+            e_j3_max = abs(WGS84_J3 / (2.0 * WGS84_J2)) * (WGS84_A / a_opt) * math.sin(math.radians(best_rj[4]))
+            e_grid = [0.0, 0.00018, 0.00035, 0.00065, round(e_j3_max, 6)]
+            inc_r_opt = math.radians(best_rj[4])
+            du_opt_cl = [_cluster_du_list(cl_rp, int(best_rj[2]), inc_r_opt) for _, cl_rp in coplanar_clusters]
+            hemi_chi2 = {}
+            for h_sgn, sgn_v in [("N", +1.0), ("S", -1.0)]:
+                lat_h = sgn_v * best_lat_cont
+                lr_h = math.radians(lat_h)
+                lam_h = math.asin(float(np.clip(math.tan(lr_h) / math.tan(inc_r_opt), -0.97, 0.97)))
+                u0_h = math.atan2(
+                    math.cos(lr_h) * math.cos(inc_r_opt) * math.sin(lam_h) + math.sin(lr_h) * math.sin(inc_r_opt),
+                    math.cos(lr_h) * math.cos(lam_h),
+                )
+                best_e_chi = 1e18
+                for ef_v in e_grid:
+                    chi_e = 0.0
+                    for c_i, (_, cl_rp) in enumerate(coplanar_clusters):
+                        # Under equatorial reflection (+lat -> -lat), ascending (0) maps to descending (1)
+                        br_eff = win_brs[c_i] if sgn_v > 0 else (1 - win_brs[c_i])
+                        rc_h = -lam_h if br_eff == 0 else math.pi + lam_h
+                        us_h = u0_h if br_eff == 0 else math.pi - u0_h
+                        inv_s = 1.0 / math.sqrt(sig2_cl[c_i])
+
+                        def _j3_cl(p2: np.ndarray) -> np.ndarray:
+                            pts_h = []
+                            for (tk, fk, fr_k), duk in zip(cl_rp, du_opt_cl[c_i]):
+                                fp0 = eci_rotating_doppler(tk, float(p2[1]) + duk, float(p2[0]), best_rj[3], 0.0, fr_k, lat_h, 0.0, inc_deg=best_rj[4], ecc_frozen=ef_v)[0]
+                                df = fp0 - fk
+                                pts_h.append((df - np.mean(df)) * inv_s)
+                            return np.concatenate(pts_h)
+
+                        s_h = solve_nls(_j3_cl, np.array([rc_h, us_h]), [rc_h - 0.6, -2.0 * np.pi], [rc_h + 0.6, 2.0 * np.pi], max_nfev=45)
+                        chi_e += float(np.sum(s_h.fun ** 2))
+                    if chi_e < best_e_chi:
+                        best_e_chi = chi_e
+                hemi_chi2[h_sgn] = best_e_chi
+            j3_log_odds_n = float(np.clip(-0.5 * (hemi_chi2["N"] - hemi_chi2["S"]), -4.0, +4.0))
+            ll_j3_hemi = np.where(lats >= 0.0, 0.5 * j3_log_odds_n, -0.5 * j3_log_odds_n)
 
             nt_all = sum(len(x[1]) for _, cl_rp in coplanar_clusters for x in cl_rp)
-            a_opt = WGS84_A + best_rj[3] * 1000.0
             n_opt = math.sqrt(GM_EARTH / (a_opt ** 3))
             gam_opt = 0.5 * WGS84_J2 * ((WGS84_A / a_opt) ** 2)
-            raan_dot_opt = -3.0 * gam_opt * n_opt * math.cos(math.radians(best_rj[4]))
+            raan_dot_opt = -3.0 * gam_opt * n_opt * math.cos(inc_r_opt)
             t0_first = coplanar_clusters[0][0]
             draans_deg = []
             for c_i in range(1, len(coplanar_clusters)):
@@ -1907,10 +2138,11 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                 "orbital_branches": ["ascending" if b == 0 else "descending" for b in win_brs],
                 "orbital_branch": "ascending" if win_brs[0] == 0 else "descending",
                 "inter_plane_draan_deg": draans_deg,
-                "best_abs_lat_deg": round(best_rj[0], 2),
+                "best_abs_lat_deg": round(best_lat_cont, 3),
                 "fitted_n_pearls": int(best_rj[2]),
                 "fitted_h_km": round(best_rj[3], 1),
                 "fitted_inc_deg": round(best_rj[4], 2),
+                "j3_hemisphere_log_odds_north": round(j3_log_odds_n, 3),
                 "rms_hz": round(math.sqrt(best_rj[6] / max(1, nt_all)), 2),
                 "closed_form_seed": cf_seed,
             }
@@ -2054,15 +2286,19 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
         gmst_r = np.radians((280.46061837 + 360.98564736629 * n_d) % 360.0)
         return (gmst_r - ra_s + math.pi)[:, None] + np.radians(lons)[None, :]
 
-    def _varpro_diurnal_ll(y_vec: np.ndarray, g_mat: np.ndarray) -> np.ndarray:
-        yc = y_vec[:, None] - np.mean(y_vec)
-        gc = g_mat - np.mean(g_mat, axis=0, keepdims=True)
-        var_g = np.sum(gc * gc, axis=0) + 1e-9
-        b_hat = np.maximum(0.0, np.sum(yc * gc, axis=0) / var_g)
+    def _varpro_diurnal_ll(y_vec: np.ndarray, g_mat: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
+        w = np.ones_like(y_vec) if weights is None else np.asarray(weights, dtype=np.float64)
+        w = w / np.mean(w)
+        y_mean = float(np.sum(w * y_vec) / np.sum(w))
+        yc = y_vec[:, None] - y_mean
+        g_mean = np.sum(w[:, None] * g_mat, axis=0, keepdims=True) / np.sum(w)
+        gc = g_mat - g_mean
+        var_g = np.sum(w[:, None] * gc * gc, axis=0) + 1e-9
+        b_hat = np.maximum(0.0, np.sum(w[:, None] * yc * gc, axis=0) / var_g)
         res_m = yc - b_hat[None, :] * gc
-        ss_lon = np.sum(res_m * res_m, axis=0)
+        ss_lon = np.sum(w[:, None] * res_m * res_m, axis=0)
         ss_min = float(np.min(ss_lon))
-        sig2 = max(0.08, ss_min / max(1, len(y_vec) - 2))
+        sig2 = max(0.06, ss_min / max(1.0, float(len(y_vec) - 2)))
         return -0.5 * (ss_lon - ss_min) / sig2
 
     # 3a) 50.3 MHz 6m meteor-scatter (06:00 LST Earth orbital apex) + midday sporadic-E
@@ -2074,8 +2310,53 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
             g_met = 0.70 * np.cos(tau_m - (6.0 / 12.0) * math.pi) + 0.30 * np.cos(tau_m - math.pi)
             ll_diurnal_lon += _varpro_diurnal_ll(np.log1p(p_vals), g_met)
 
-    # 3b) 137.5 MHz sun-synchronous weather/Earth-observation moving-Doppler passes (09:30 & 14:30 sunlit LST planes)
-    sso_ts = [float(e["utc"]) for e in iono_epochs if isinstance(e.get("vhf_sso_137m"), dict) and int(e["vhf_sso_137m"].get("moving_tracks", 0)) >= 1]
+    # 3b) 137.5 MHz sun-synchronous (i ~ 98.7 deg) full S-curve node inversion + snapshot fallback
+    sso_arcs = [
+        (float(e["utc"]), e["vhf_sso_137m"]["sso_arc"])
+        for e in iono_epochs
+        if isinstance(e.get("vhf_sso_137m"), dict) and isinstance(e["vhf_sso_137m"].get("sso_arc"), dict)
+    ]
+    sso_ts = [
+        float(e["utc"])
+        for e in iono_epochs
+        if isinstance(e.get("vhf_sso_137m"), dict) and int(e["vhf_sso_137m"].get("moving_tracks", 0)) >= 1 and "sso_arc" not in e["vhf_sso_137m"]
+    ]
+    lat_sso_ref = float(leo_meta.get("best_abs_lat_deg", 40.0))
+    sso_inversions = 0
+    for _, arc_d in sso_arcs:
+        ta_s = np.array(arc_d["t_utc"], dtype=np.float64)
+        fa_s = np.array(arc_d["f_hz"], dtype=np.float64)
+        if len(ta_s) < 12:
+            continue
+        t_r0 = ta_s - ta_s[0]
+        fr_s = round(float(np.median(fa_s)), -2)
+        lr_s, ir_s = math.radians(lat_sso_ref), math.radians(98.7)
+        lam_s0 = math.asin(float(np.clip(math.tan(lr_s) / math.tan(ir_s), -0.95, 0.95)))
+        u0_s0 = math.atan2(math.cos(lr_s) * math.cos(ir_s) * math.sin(lam_s0) + math.sin(lr_s) * math.sin(ir_s), math.cos(lr_s) * math.cos(lam_s0))
+        best_sso = (1e18, 0, 0.0)
+        for br_s in (0, 1):
+            rc_s = -lam_s0 if br_s == 0 else math.pi + lam_s0
+            us_s = u0_s0 if br_s == 0 else math.pi - u0_s0
+
+            def _sso_res(ps: np.ndarray) -> np.ndarray:
+                fp_s = eci_rotating_doppler(t_r0, float(ps[1]), float(ps[0]), float(ps[2]), 0.0, fr_s, lat_sso_ref, inc_deg=98.7)[0]
+                df_s = fp_s - fa_s
+                return df_s - np.mean(df_s)
+
+            sol_sso = solve_nls(_sso_res, np.array([rc_s, us_s, 825.0]), [rc_s - 0.55, -2.0 * np.pi, 700.0], [rc_s + 0.55, 2.0 * np.pi, 920.0], max_nfev=50)
+            rms_sso = float(np.sqrt(np.mean(sol_sso.fun ** 2)))
+            if rms_sso < best_sso[0]:
+                best_sso = (rms_sso, br_s, float(sol_sso.x[0]))
+        if best_sso[0] <= 25.0:
+            sso_inversions += 1
+            tau_arc = _solar_tau_matrix(np.array([float(ta_s[0])], dtype=np.float64))[0]
+            # Ascending node local solar time LTAN = tau_solar(t0, lon) + raan_fit; standard 137 MHz SSO planes sit at LTAN ~ 14:30 or LTDN ~ 09:30 (LTAN ~ 21:30)
+            ltan_rad = tau_arc + best_sso[2]
+            if best_sso[1] == 0:
+                ll_arc = np.log(0.70 * np.exp(4.5 * np.cos(ltan_rad - (14.5 / 12.0) * math.pi)) + 0.30 * np.exp(3.5 * np.cos(ltan_rad - (21.5 / 12.0) * math.pi)))
+            else:
+                ll_arc = np.log(0.70 * np.exp(4.5 * np.cos(ltan_rad - (21.5 / 12.0) * math.pi)) + 0.30 * np.exp(3.5 * np.cos(ltan_rad - (14.5 / 12.0) * math.pi)))
+            ll_diurnal_lon += ll_arc - float(np.max(ll_arc))
     if sso_ts:
         tau_s = _solar_tau_matrix(np.array(sso_ts, dtype=np.float64))
         ll_sso = np.sum(
@@ -2086,17 +2367,67 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
         )
         ll_diurnal_lon += (ll_sso - float(np.max(ll_sso))) * (1.0 / max(1.0, math.sqrt(len(sso_ts))))
 
-    # 3c) 1,090.0 MHz worldwide transponder 8-us preamble envelope rate (zero bits decoded; disabled under --natural-only)
-    p1090_eps = [(float(e["utc"]), int(e["lband_1090m"]["frames_8s"])) for e in iono_epochs if isinstance(e.get("lband_1090m"), dict)]
-    if (not natural_only) and len(p1090_eps) >= 6 and (p1090_eps[-1][0] - p1090_eps[0][0]) >= 18000.0:
-        r_vals = np.array([v for _, v in p1090_eps], dtype=np.float64)
-        if float(np.max(r_vals) - np.min(r_vals)) >= 4.0:
-            tau_a = _solar_tau_matrix(np.array([t for t, _ in p1090_eps], dtype=np.float64))
+    # 3c) 1,090.0 MHz Jensen-unbiased weighted sub-window occupancy + Wick k4 shot-noise cumulant (disabled under --natural-only)
+    p1090_rows = []
+    k4_rows = []
+    for e in iono_epochs:
+        b1 = e.get("lband_1090m")
+        if isinstance(b1, dict):
+            tu = float(e["utc"])
+            if isinstance(b1.get("frames_per_window"), list) and b1["frames_per_window"]:
+                ws_f = [math.log1p(min(float(w), 20.0)) for w in b1["frames_per_window"]]
+                p1090_rows.append((tu, float(np.mean(ws_f)), float(len(ws_f)), int(b1.get("frames_total", b1["frames_8s"]))))
+            else:
+                v8 = float(b1.get("frames_8s", 0))
+                p1090_rows.append((tu, math.log1p(min(v8, 20.0)), 1.0, int(v8)))
+            if "wick_k4_p90" in b1:
+                k4_rows.append((tu, float(b1["wick_k4_p90"])))
+    if (not natural_only) and len(p1090_rows) >= 6 and (p1090_rows[-1][0] - p1090_rows[0][0]) >= 18000.0:
+        raw_span = max(r[3] for r in p1090_rows) - min(r[3] for r in p1090_rows)
+        if raw_span >= 4:
+            tau_a = _solar_tau_matrix(np.array([r[0] for r in p1090_rows], dtype=np.float64))
             g_1090 = 0.80 * np.cos(tau_a - (14.5 / 12.0) * math.pi) - 0.20 * np.cos(2.0 * (tau_a - (3.25 / 12.0) * math.pi))
-            ll_diurnal_lon += _varpro_diurnal_ll(np.log1p(r_vals), g_1090)
+            y_occ = np.array([r[1] for r in p1090_rows], dtype=np.float64)
+            w_occ = np.array([r[2] for r in p1090_rows], dtype=np.float64)
+            ll_diurnal_lon += _varpro_diurnal_ll(y_occ, g_1090, weights=w_occ)
+    if (not natural_only) and len(k4_rows) >= 8 and (k4_rows[-1][0] - k4_rows[0][0]) >= 21600.0:
+        k4_v = np.array([r[1] for r in k4_rows], dtype=np.float64)
+        if float(np.percentile(k4_v, 90) - np.percentile(k4_v, 10)) >= 0.04:
+            tau_k = _solar_tau_matrix(np.array([r[0] for r in k4_rows], dtype=np.float64))
+            g_k = 0.80 * np.cos(tau_k - (14.5 / 12.0) * math.pi) - 0.20 * np.cos(2.0 * (tau_k - (3.25 / 12.0) * math.pi))
+            ll_diurnal_lon += 0.5 * _varpro_diurnal_ll(np.log1p(np.maximum(0.0, k4_v)), g_k)
+
+    # 3d) Dual-band Dicke Galactic synchrotron 23h 56m 04s sidereal drift scan (49 MHz vs 446.5 MHz; active in --natural-only too)
+    gal_eps = [(float(e["utc"]), float(e["galactic_dicke"]["diff_db"])) for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict)]
+    ll_gal_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
+    if len(gal_eps) >= 10 and (gal_eps[-1][0] - gal_eps[0][0]) >= 28800.0:
+        ts_g = np.array([r[0] for r in gal_eps], dtype=np.float64)
+        y_gal = np.array([r[1] for r in gal_eps], dtype=np.float64)
+        if float(np.max(y_gal) - np.min(y_gal)) >= 0.25:
+            n_dg = (ts_g / 86400.0 + 2440587.5) - 2451545.0
+            gmst_g = np.radians((280.46061837 + 360.98564736629 * n_dg) % 360.0)
+            ra_zen = gmst_g[:, None] + np.radians(lons)[None, :]  # (M, 720)
+            r_gal_m = np.array([
+                [-0.0548755604, -0.8734370902, -0.4838350155],
+                [+0.4941094279, -0.4448296300, +0.7469822445],
+                [-0.8676661490, -0.1980763734, +0.4559837762],
+            ])
+            abs_phi_ref = math.radians(float(leo_meta.get("best_abs_lat_deg", 40.0)))
+            for sgn_g, mask_rows in [(+1.0, lats >= 0.0), (-1.0, lats < 0.0)]:
+                dec_z = sgn_g * abs_phi_ref
+                ux = math.cos(dec_z) * np.cos(ra_zen)
+                uy = math.cos(dec_z) * np.sin(ra_zen)
+                uz = np.full_like(ux, math.sin(dec_z))
+                gx = r_gal_m[0, 0] * ux + r_gal_m[0, 1] * uy + r_gal_m[0, 2] * uz
+                gy = r_gal_m[1, 0] * ux + r_gal_m[1, 1] * uy + r_gal_m[1, 2] * uz
+                gz = np.clip(r_gal_m[2, 0] * ux + r_gal_m[2, 1] * uy + r_gal_m[2, 2] * uz, -1.0, 1.0)
+                l_gal = np.arctan2(gy, gx)
+                g_synch = np.exp(-(gz * gz) / (2.0 * (0.28 ** 2))) * (1.0 + 0.65 * np.cos(l_gal) + 0.35 * np.cos(l_gal - math.radians(80.0)))
+                ll_row = 0.5 * _varpro_diurnal_ll(y_gal, g_synch)
+                ll_gal_2d[mask_rows, :] = ll_row[None, :]
 
     lat2, lon2 = lats[:, None], lons[None, :]
-    ll_tot = ll_lat_1d[:, None] + ll_iono + ll_diurnal_lon[None, :]
+    ll_tot = ll_lat_1d[:, None] + ll_j3_hemi[:, None] + ll_iono + ll_diurnal_lon[None, :] + ll_gal_2d
     post_global = np.exp(ll_tot - np.max(ll_tot))
     # Weight by spherical surface area element cos(lat) so polar grid cells are not over-weighted
     post_global *= np.maximum(np.cos(np.radians(lat2)), 1e-4)
@@ -2135,8 +2466,10 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
         "leo_coplanar": leo_meta,
         "iono_epochs_used": len(iono_epochs),
         "meteor_50m_epochs": len(met_eps),
-        "sso_137m_detections": len(sso_ts),
-        "diurnal_1090m_epochs": (0 if natural_only else len(p1090_eps)),
+        "sso_137m_detections": len(sso_ts) + len(sso_arcs),
+        "sso_137m_arcs_inverted": sso_inversions,
+        "galactic_dicke_epochs": len(gal_eps),
+        "diurnal_1090m_epochs": (0 if natural_only else len(p1090_rows)),
         "solar_muf_scale": round(best_s_muf, 3),
         "muf_slope_db_per_hr": (round(muf_slope_db_hr, 3) if muf_slope_db_hr is not None else None),
         "map_lat_deg": top["map_lat_deg"],
