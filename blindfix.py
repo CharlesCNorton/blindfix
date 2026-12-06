@@ -5,11 +5,14 @@ gravimetry, and 1,420.4058 MHz neutral hydrogen spectroscopy.
 
 Commands:
     python blindfix.py selftest
+    python blindfix.py discover --freq-khz 11175 [--gps-only] [--genuine-kiwi] [--target lat,lon] [--max-stations 32]
+    python blindfix.py harvest --freq-khz 11175 --seconds 16 --out-dir cohort_dir [--gps-only] [--genuine-kiwi]
+    python blindfix.py inspect <cohort_dir_or_iq_or_uri> [--freq-mhz <MHz>] [--min-snr-db 6.0]
+    python blindfix.py correlate --cohort cohort_dir [--bandpass-hz LO HI] [--method {auto,caf,scot,fm,hbt}]
+    python blindfix.py array [--cohort cohort_dir | --delays d.json | --stations ... | --auto-global | --nodes ...]
     python blindfix.py survey [--out survey.json | --leo-only --out pass.json | --out-dir dir --hours 24]
-    python blindfix.py harvest --freq-khz 20.0 --seconds 8 --out-dir global_pool [--max-stations 0]
     python blindfix.py locate [--survey-json survey.json | --lat <deg> --lon <deg> | --claimed-lat <deg> --claimed-lon <deg> | --tle cat.tle]
     python blindfix.py origin <capture_or_iq_or_uri> --lat <deg> [--lon <deg>] [--no-pilot]
-    python blindfix.py array [--stations lat,lon,src ... | --stations-file f.txt | --auto-global | --nodes n0.json ...]
     python blindfix.py sense [--mode {auto,bragg,flare,shock,tectonic,sprites,grid}] [--iq-file ... | --stations ... | --paths ...]
     python blindfix.py hi [--lat <deg> --lon <deg> | --calibrate-ppm | --flipper-pilot --allow-tx | --save-ref out.npz | --diff on.npz off.npz]
     python blindfix.py cosmography <archive.json>
@@ -351,14 +354,7 @@ def measure_flipper_pilot_once(fz: FlipperCLI, sub_info: tuple[str, int, int]) -
     df = rate / nfft
     span = int(60_000 / df)
     pk = (mid - span) + int(np.argmax(spec[mid - span : mid + span]))
-    if 1 <= pk < nfft - 1:
-        delta = parabolic_peak_offset(
-            math.log(float(spec[pk - 1]) + 1e-18),
-            math.log(float(spec[pk]) + 1e-18),
-            math.log(float(spec[pk + 1]) + 1e-18),
-        )
-    else:
-        delta = 0.0
+    delta = refined_subbin_delta(spec, pk, log_domain=True)
     offset_hz = ((pk + delta) - mid) * df
     tone_lin = float(np.sum(spec[pk - 3 : pk + 4]))
     floor_lin = float(np.median(spec))
@@ -530,6 +526,59 @@ def decimate_power_envelope(iq: np.ndarray, fs_hz: float, target_fs_hz: float) -
     env = (np.abs(iq[: n_blk * dec]) ** 2).reshape(n_blk, dec).mean(axis=1).astype(np.float64)
     env = (env - float(np.mean(env))) / (float(np.std(env)) + 1e-12)
     return env, fs_out
+
+
+def kaiser_sinc_resample(
+    iq: np.ndarray,
+    fs_in: float,
+    fs_out: float,
+    t0_shift_s: float = 0.0,
+    n_out: int | None = None,
+) -> np.ndarray:
+    """16-tap Kaiser-windowed (beta=6.0) sinc fractional resampler and sub-sample UTC phase-center shifter."""
+    if len(iq) < 18:
+        return np.asarray(iq, dtype=np.complex64).copy()
+    dur_avail = (len(iq) - 9.0) / float(fs_in) - float(t0_shift_s)
+    if n_out is None:
+        n_out = max(0, int(math.floor(dur_avail * float(fs_out))))
+    if n_out <= 0:
+        return np.zeros(0, dtype=np.complex64)
+    idx_f = (float(t0_shift_s) + np.arange(n_out, dtype=np.float64) / float(fs_out)) * float(fs_in)
+    i_base = np.floor(idx_f).astype(np.int64)
+    frac = idx_f - i_base
+    taps = np.arange(-7, 9, dtype=np.float64)
+    u = frac[:, None] - taps[None, :]
+    w = np.sinc(u) * (np.i0(6.0 * np.sqrt(np.maximum(0.0, 1.0 - (u / 8.0) ** 2))) / float(np.i0(6.0)))
+    w /= np.sum(w, axis=1, keepdims=True)
+    gather = np.clip(i_base[:, None] + taps.astype(np.int64)[None, :], 0, len(iq) - 1)
+    return np.sum(w * np.asarray(iq)[gather], axis=1)
+
+
+def unit_sphere_vec(lat_deg, lon_deg) -> np.ndarray:
+    """Convert spherical (lat_deg, lon_deg) scalars or arrays to Cartesian unit 3-vector(s)."""
+    la, lo = np.radians(lat_deg), np.radians(lon_deg)
+    ca = np.cos(la)
+    return np.stack([ca * np.cos(lo), ca * np.sin(lo), np.sin(la)], axis=-1)
+
+
+def great_circle_azimuth_deg(lat1_deg, lon1_deg, lat2_deg, lon2_deg):
+    """Forward spherical bearing in [0, 360) degrees from (lat1, lon1) toward (lat2, lon2)."""
+    p1, l1 = np.radians(lat1_deg), np.radians(lon1_deg)
+    p2, l2 = np.radians(lat2_deg), np.radians(lon2_deg)
+    dl = l2 - l1
+    az = (np.degrees(np.arctan2(np.sin(dl) * np.cos(p2), np.cos(p1) * np.sin(p2) - np.sin(p1) * np.cos(p2) * np.cos(dl))) + 360.0) % 360.0
+    return float(az) if np.ndim(az) == 0 else az
+
+
+def skywave_slant_path_km(d_gc_km, h_ion_km: float, n_hops: int = 1):
+    """Cancellation-free spherical multi-hop ionospheric group slant path (km) at virtual height h_ion_km."""
+    d_arr = np.asarray(d_gc_km, dtype=np.float64)
+    re = MEAN_EARTH_R_KM
+    hops = max(1, int(n_hops))
+    h_v = max(0.0, float(h_ion_km))
+    s_half = np.sin(d_arr / (4.0 * hops * re))
+    out = 2.0 * hops * np.sqrt(h_v * h_v + 4.0 * re * (re + h_v) * (s_half * s_half))
+    return float(out) if np.ndim(d_gc_km) == 0 else out
 
 
 def geodesic_distance_km(lat1_deg, lon1_deg, lat2_deg, lon2_deg):
@@ -837,15 +886,7 @@ def extract_lband_bursts(iq: np.ndarray, t_start: float, f_lo_hz: int, rate_hz: 
         best_row = int(np.argmax(ratios))
         best_cw_snr = float(ratios[best_row])
         full_idx = int(in_ch_idx[int(pk_cols[best_row])])
-        sp_row = sp_all[best_row]
-        if 1 <= full_idx < nfft_p - 1:
-            dlt = parabolic_peak_offset(
-                math.log(float(sp_row[full_idx - 1]) + 1e-18),
-                math.log(float(sp_row[full_idx]) + 1e-18),
-                math.log(float(sp_row[full_idx + 1]) + 1e-18),
-            )
-        else:
-            dlt = 0.0
+        dlt = refined_subbin_delta(sp_all[best_row], full_idx, log_domain=True)
         best_f_cw = float(f_grid[full_idx]) + dlt * (fs_d / nfft_p)
         best_step_t = (float(starts[best_row]) + 0.5 * w_len) / fs_d
 
@@ -1745,11 +1786,7 @@ def _measure_multiband_diurnal_addons(include_satellites: bool = True, natural_o
                         snr_l = 10.0 * math.log10(float(loc_w[pk_l]) / med_w + 1e-18)
                         if snr_l >= 7.5:
                             b_pk = b_center - 16 + pk_l
-                            dlt = parabolic_peak_offset(
-                                math.log(float(pe[b_pk - 1]) + 1e-18),
-                                math.log(float(pe[b_pk]) + 1e-18),
-                                math.log(float(pe[b_pk + 1]) + 1e-18),
-                            )
+                            dlt = refined_subbin_delta(pe, b_pk, log_domain=True)
                             f_meas = float(f_grid_b[b_pk]) + dlt * df_bin_b
                             arc_ts.append(round(t_m, 3))
                             arc_fs.append(round(f_meas, 2))
@@ -3413,7 +3450,8 @@ def capture_kiwisdr_iq(
     freq_khz: float,
     seconds: float,
     return_gps_flag: bool = False,
-) -> tuple[np.ndarray, float, float] | tuple[np.ndarray, float, float, bool]:
+    return_meta: bool = False,
+):
     """Stream GPSDO-nanosecond-aligned 12 kHz complex IQ directly from a public KiwiSDR WebSocket endpoint."""
     ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
     ts_tag = int(time.time())
@@ -3516,25 +3554,42 @@ def capture_kiwisdr_iq(
     iq_raw = np.concatenate(iq_chunks)
     iq_raw -= np.mean(iq_raw)
     rate_nom = 12_000.0
+    is_clone = (sr_exact is not None and abs(sr_exact - 12_000.0) <= 0.05) or (int(port) in (8888, 18073))
+    hw_class = "kiwi_122m" if is_clone else "kiwi_66m"
     if len(pkt_gps) >= 8:
         ks_p = np.array([p[0] for p in pkt_gps], dtype=np.float64)
-        ts_p = np.array([p[1] for p in pkt_gps], dtype=np.float64)
+        ts_raw = np.array([p[1] for p in pkt_gps], dtype=np.float64)
+        ts_p = ts_raw[0] + ((ts_raw - ts_raw[0] + 302_400.0) % 604_800.0) - 302_400.0
         slp, t_gps0 = np.polyfit(ks_p, ts_p, 1)
         sr_gps = 1.0 / float(slp)
-        if 11980.0 <= sr_gps <= 12020.0:
-            # Convert GPS seconds-of-week to Unix UTC (GPS epoch 315964800 + integer week - 18s leap offset)
+        gps_jitter_us = float(np.sqrt(np.mean((ts_p - (slp * ks_p + t_gps0)) ** 2))) * 1.0e6
+        if 11980.0 <= sr_gps <= 12020.0 and gps_jitter_us <= 2500.0:
             gps_now = time.time() - 315_964_800.0 + 18.0
             week_base_unix = math.floor((gps_now - float(t_gps0)) / 604_800.0 + 0.5) * 604_800.0 + 315_964_800.0 - 18.0
             t_utc0 = week_base_unix + float(t_gps0)
-            n_out = min(int(round(seconds * rate_nom)), int(math.floor((len(iq_raw) - 1) * (rate_nom / sr_gps))))
-            idx_f = (np.arange(n_out, dtype=np.float64) / rate_nom) * sr_gps
-            x_idx = np.arange(len(iq_raw), dtype=np.float64)
-            iq_sync = np.interp(idx_f, x_idx, np.real(iq_raw)) + 1j * np.interp(idx_f, x_idx, np.imag(iq_raw))
+            n_out = min(int(round(seconds * rate_nom)), max(0, int(math.floor(((len(iq_raw) - 9.0) / sr_gps) * rate_nom))))
+            iq_sync = kaiser_sinc_resample(iq_raw, sr_gps, rate_nom, t0_shift_s=0.0, n_out=n_out).astype(np.complex64)
+            if return_meta:
+                return iq_sync, rate_nom, t_utc0, {
+                    "has_gps": True,
+                    "hw_class": hw_class,
+                    "sr_adc_hz": round(float(sr_exact or sr_gps), 4),
+                    "sr_gps_hz": round(float(sr_gps), 5),
+                    "gps_jitter_us": round(gps_jitter_us, 2),
+                }
             if return_gps_flag:
-                return iq_sync.astype(np.complex64), rate_nom, t_utc0, True
-            return iq_sync.astype(np.complex64), rate_nom, t_utc0
+                return iq_sync, rate_nom, t_utc0, True
+            return iq_sync, rate_nom, t_utc0
     sr_use = sr_exact if sr_exact is not None else rate_nom
     iq_trim = iq_raw[: int(round(seconds * sr_use))].astype(np.complex64)
+    if return_meta:
+        return iq_trim, sr_use, t_wall_start, {
+            "has_gps": False,
+            "hw_class": hw_class,
+            "sr_adc_hz": round(float(sr_use), 4),
+            "sr_gps_hz": None,
+            "gps_jitter_us": None,
+        }
     if return_gps_flag:
         return iq_trim, sr_use, t_wall_start, False
     return iq_trim, sr_use, t_wall_start
@@ -3613,6 +3668,33 @@ def fetch_satnogs_observations(obs_ids: list[int]) -> list[dict]:
     return records
 
 
+def _parse_lat_lon_pair(val: str | None) -> tuple[float, float] | None:
+    if not val or not str(val).strip():
+        return None
+    pts = [float(x.strip()) for x in str(val).split(",")]
+    if len(pts) != 2:
+        raise SystemExit(f"Expected 'lat,lon' coordinate pair, got: {val}")
+    return pts[0], pts[1]
+
+
+def _parse_bbox_spec(val: str | None) -> tuple[float, float, float, float] | None:
+    if not val or not str(val).strip():
+        return None
+    pts = [float(x.strip()) for x in str(val).split(",")]
+    if len(pts) != 4:
+        raise SystemExit(f"Expected 'lat_min,lat_max,lon_min,lon_max' bbox, got: {val}")
+    return pts[0], pts[1], pts[2], pts[3]
+
+
+def _parse_near_spec(val: str | None) -> tuple[float, float, float] | None:
+    if not val or not str(val).strip():
+        return None
+    pts = [float(x.strip()) for x in str(val).split(",")]
+    if len(pts) != 3:
+        raise SystemExit(f"Expected 'lat,lon,radius_km' for --near, got: {val}")
+    return pts[0], pts[1], pts[2]
+
+
 def discover_global_receivers(
     freq_hz: float,
     seconds: float = 8.0,
@@ -3620,12 +3702,31 @@ def discover_global_receivers(
     max_stations: int = 0,
     min_spacing_km: float = 0.0,
     require_gps: bool = False,
+    genuine_kiwi: bool = False,
+    bbox: tuple[float, float, float, float] | None = None,
+    near_target: tuple[float, float, float] | None = None,
+    azimuth_target: tuple[float, float] | None = None,
 ) -> list[dict]:
-    """Discover all online open-channel public KiwiSDR (0-32 MHz) and Airspy SpyServer (VHF/UHF/L-band) receivers."""
+    """Discover online public KiwiSDR (0-32 MHz) and SpyServer receivers with hardware, region, and GDOP stratification."""
     net_m = network.strip().lower()
     f_hz = float(freq_hz)
     dur_s = float(seconds)
     pool_out: list[dict] = []
+
+    def _in_region(la: float, lo: float) -> bool:
+        if bbox is not None:
+            la0, la1, lo0, lo1 = bbox
+            if not (la0 <= la <= la1):
+                return False
+            if lo0 <= lo1:
+                if not (lo0 <= lo <= lo1):
+                    return False
+            elif not (lo >= lo0 or lo <= lo1):
+                return False
+        if near_target is not None:
+            if geodesic_distance_km(la, lo, near_target[0], near_target[1]) > near_target[2]:
+                return False
+        return True
 
     if net_m in ("all", "kiwi") and 0.0 <= f_hz <= 32_000_000.0:
         f_khz = f_hz / 1000.0
@@ -3651,7 +3752,7 @@ def discover_global_receivers(
                     if not m_gps:
                         continue
                     lat, lon = float(m_gps.group(1)), float(m_gps.group(2))
-                    if abs(lat) < 0.01 and abs(lon) < 0.01:
+                    if (abs(lat) < 0.01 and abs(lon) < 0.01) or not _in_region(lat, lon):
                         continue
                     b_str = str(nd.get("bands", "0-30000000"))
                     m_b = re.match(r"(\d+)-(\d+)", b_str)
@@ -3661,11 +3762,16 @@ def discover_global_receivers(
                     if not m_u:
                         continue
                     host, port = m_u.group(1), int(m_u.group(2) or 8073)
+                    hw_str = (str(nd.get("sdr_hw", "")) + " " + str(nd.get("name", ""))).lower()
+                    likely_clone = (port in (8888, 18073)) or any(k in hw_str for k in ("web-888", "web888", "raspsdr", "rx888", "rx-888"))
+                    if genuine_kiwi and likely_clone:
+                        continue
                     snr_tok = str(nd.get("snr", "0,0")).split(",")[0]
                     snr_v = int(snr_tok) if snr_tok.isdigit() else 0
                     uri = f"kiwi://{host}:{port}/{f_khz:.3f}/{dur_s:.1f}"
                     pool_out.append({
                         "net": "kiwi",
+                        "hw_class": ("kiwi_122m" if likely_clone else "kiwi_66m"),
                         "host": host,
                         "port": port,
                         "lat": lat,
@@ -3678,7 +3784,7 @@ def discover_global_receivers(
                         "spec": f"{lat:.5f},{lon:.5f},{uri}",
                     })
 
-    if net_m in ("all", "spyserver") and not require_gps:
+    if net_m in ("all", "spyserver") and not require_gps and not genuine_kiwi:
         with contextlib.suppress(Exception):
             raw_sp = _http_get_bytes("https://airspy.com/directory/status.json", timeout=15.0)
             d_sp = json.loads(raw_sp.decode("utf-8", errors="replace"))
@@ -3699,12 +3805,13 @@ def discover_global_receivers(
                 if "lat" not in loc or "long" not in loc:
                     continue
                 lat, lon = float(loc["lat"]), float(loc["long"])
-                if abs(lat) < 0.01 and abs(lon) < 0.01:
+                if (abs(lat) < 0.01 and abs(lon) < 0.01) or not _in_region(lat, lon):
                     continue
                 host, port = str(s["streamingHost"]), int(s.get("streamingPort", 5555))
                 uri = f"spyserver://{host}:{port}/{int(round(f_hz))}/{dur_s:.1f}"
                 pool_out.append({
                     "net": "spyserver",
+                    "hw_class": "spyserver",
                     "host": host,
                     "port": port,
                     "lat": lat,
@@ -3717,17 +3824,92 @@ def discover_global_receivers(
                     "spec": f"{lat:.5f},{lon:.5f},{uri}",
                 })
 
-    # Rank GPSDO-disciplined high-SNR multi-slot nodes first so wave anchors sit at the front of the list
-    pool_out.sort(key=lambda x: (1 if x["has_gps"] else 0, min(3, x["free_slots"]), x["snr_db"], x["fixes_min"]), reverse=True)
-    if min_spacing_km > 0.0:
+    pool_out.sort(key=lambda x: (1 if x["has_gps"] else 0, 0 if x["hw_class"] == "kiwi_122m" else 1, min(3, x["free_slots"]), x["snr_db"], x["fixes_min"]), reverse=True)
+    eff_spacing = float(min_spacing_km) if float(min_spacing_km) > 0.0 else (35.0 if (azimuth_target is not None or int(max_stations) > 0) else 0.0)
+    if eff_spacing > 0.0:
         dedup: list[dict] = []
         for c in pool_out:
-            if all(geodesic_distance_km(c["lat"], c["lon"], k["lat"], k["lon"]) >= min_spacing_km for k in dedup):
+            if all(geodesic_distance_km(c["lat"], c["lon"], k["lat"], k["lon"]) >= eff_spacing for k in dedup):
                 dedup.append(c)
         pool_out = dedup
-    if int(max_stations) > 0:
-        pool_out = pool_out[: int(max_stations)]
+
+    cap_n = int(max_stations)
+    if cap_n > 0 and len(pool_out) > cap_n:
+        if azimuth_target is not None:
+            t_la, t_lo = azimuth_target
+            sectors: list[list[dict]] = [[] for _ in range(12)]
+            for c in pool_out:
+                d_t = geodesic_distance_km(t_la, t_lo, c["lat"], c["lon"])
+                if d_t > 4500.0:
+                    continue
+                sec = int(great_circle_azimuth_deg(t_la, t_lo, c["lat"], c["lon"]) // 30.0) % 12
+                sectors[sec].append(c)
+            picked: list[dict] = []
+            while len(picked) < cap_n and any(sectors):
+                for sec in range(12):
+                    if sectors[sec] and len(picked) < cap_n:
+                        picked.append(sectors[sec].pop(0))
+            if len(picked) < cap_n:
+                seen_u = {p["uri"] for p in picked}
+                picked.extend([c for c in pool_out if c["uri"] not in seen_u][: cap_n - len(picked)])
+            pool_out = picked
+        else:
+            # Quality-weighted farthest-point geodesic stratification prevents single-country clustering
+            picked = [pool_out[0]]
+            rem_p = pool_out[1:]
+            lats_r = np.array([c["lat"] for c in rem_p], dtype=np.float64)
+            lons_r = np.array([c["lon"] for c in rem_p], dtype=np.float64)
+            qual_r = np.array([1.0 + 0.5 * (1.0 if c["has_gps"] else 0.0) + 0.02 * min(35, c["snr_db"]) for c in rem_p], dtype=np.float64)
+            min_d = geodesic_distance_km(picked[0]["lat"], picked[0]["lon"], lats_r, lons_r)
+            taken = np.zeros(len(rem_p), dtype=bool)
+            while len(picked) < cap_n and not np.all(taken):
+                scores = np.where(taken, -1.0, qual_r * np.sqrt(np.maximum(1.0, min_d)))
+                ib = int(np.argmax(scores))
+                taken[ib] = True
+                picked.append(rem_p[ib])
+                min_d = np.minimum(min_d, geodesic_distance_km(rem_p[ib]["lat"], rem_p[ib]["lon"], lats_r, lons_r))
+            pool_out = picked
     return pool_out
+
+
+def solve_discover(args: argparse.Namespace) -> dict:
+    """Granular global SDR receiver discovery, hardware filtering, and azimuthal GDOP stratification."""
+    f_hz = float(args.freq_mhz) * 1.0e6 if getattr(args, "freq_mhz", None) is not None else float(args.freq_khz) * 1000.0
+    az_tgt = _parse_lat_lon_pair(getattr(args, "target", None))
+    cands = discover_global_receivers(
+        f_hz,
+        seconds=float(args.seconds),
+        network=str(args.network),
+        max_stations=int(args.max_stations),
+        min_spacing_km=float(args.min_spacing_km),
+        require_gps=bool(args.gps_only),
+        genuine_kiwi=bool(args.genuine_kiwi),
+        bbox=_parse_bbox_spec(getattr(args, "bbox", None)),
+        near_target=_parse_near_spec(getattr(args, "near", None)),
+        azimuth_target=az_tgt,
+    )
+    sectors_hit = 0
+    if az_tgt is not None and cands:
+        azs = [int(great_circle_azimuth_deg(az_tgt[0], az_tgt[1], c["lat"], c["lon"]) // 30.0) % 12 for c in cands]
+        sectors_hit = len(set(azs))
+    res = {
+        "mode": "GLOBAL_SDR_DISCOVERY",
+        "freq_hz": f_hz,
+        "selected_stations": len(cands),
+        "gps_locked_count": sum(1 for c in cands if c["has_gps"]),
+        "genuine_66m_count": sum(1 for c in cands if c.get("hw_class") == "kiwi_66m"),
+        "azimuth_sectors_30deg": sectors_hit,
+        "stations": cands,
+    }
+    if getattr(args, "out", None):
+        out_p = pathlib.Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if out_p.suffix.lower() == ".json":
+            out_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        else:
+            out_p.write_text("\n".join(c["spec"] for c in cands), encoding="utf-8")
+        res["saved"] = str(out_p)
+    return res
 
 
 def deskew_unlocked_streams(records: list[dict]) -> list[dict]:
@@ -3753,13 +3935,8 @@ def deskew_unlocked_streams(records: list[dict]) -> list[dict]:
             ac_idx = np.where(ac_m)[0]
             ipk = int(ac_idx[int(np.argmax(sp_a[ac_idx]))])
             if float(sp_a[ipk]) >= 15.0 * med_a and 0 < ipk < n_a - 1:
-                dlt = parabolic_peak_offset(math.log(float(sp_a[ipk - 1]) + 1e-18), math.log(float(sp_a[ipk]) + 1e-18), math.log(float(sp_a[ipk + 1]) + 1e-18))
-                f_ref_a = float(fg_a[ipk]) + dlt * (fs_a / float(n_a))
-        dec_e = max(1, int(round(fs_a / 1000.0)))
-        fs_e = fs_a / float(dec_e)
-        ne = n_a // dec_e
-        env_a = (np.abs(iq_a[: ne * dec_e]) ** 2).reshape(ne, dec_e).mean(axis=1)
-        env_a = (env_a - float(np.mean(env_a))) / (float(np.std(env_a)) + 1e-12)
+                f_ref_a = float(fg_a[ipk]) + refined_subbin_delta(sp_a, ipk, log_domain=True) * (fs_a / float(n_a))
+        env_a, fs_e = decimate_power_envelope(iq_a, fs_a, 1000.0)
         anc_meta.append((a, f_ref_a, env_a, fs_e))
 
     for u in unlocked:
@@ -3775,10 +3952,7 @@ def deskew_unlocked_streams(records: list[dict]) -> list[dict]:
             iq_u = iq_u[: nd_u * dec_f].reshape(nd_u, dec_f).mean(axis=1)
             fs_u = fs_u / float(dec_f)
         if abs(fs_u - fs_target) > 1e-3 and 0.75 <= (fs_u / fs_target) <= 1.35:
-            n_out = int(math.floor((len(iq_u) - 1) * (fs_target / fs_u)))
-            idx_f = (np.arange(n_out, dtype=np.float64) / fs_target) * fs_u
-            xi = np.arange(len(iq_u), dtype=np.float64)
-            iq_u = np.interp(idx_f, xi, np.real(iq_u)) + 1j * np.interp(idx_f, xi, np.imag(iq_u))
+            iq_u = kaiser_sinc_resample(iq_u, fs_u, fs_target)
             fs_u = fs_target
         u["fs"] = fs_u
 
@@ -3793,18 +3967,14 @@ def deskew_unlocked_streams(records: list[dict]) -> list[dict]:
                 w_idx = np.where(win_m)[0]
                 jpk = int(w_idx[int(np.argmax(sp_u[w_idx]))])
                 if float(sp_u[jpk]) >= 8.0 * med_u and 0 < jpk < n_u - 1:
-                    dlt_u = parabolic_peak_offset(math.log(float(sp_u[jpk - 1]) + 1e-18), math.log(float(sp_u[jpk]) + 1e-18), math.log(float(sp_u[jpk + 1]) + 1e-18))
-                    f_meas_u = float(fg_u[jpk]) + dlt_u * (fs_u / float(n_u))
+                    f_meas_u = float(fg_u[jpk]) + refined_subbin_delta(sp_u, jpk, log_domain=True) * (fs_u / float(n_u))
                     df_corr = f_meas_u - f_ref_a
                     tv_u = np.arange(n_u, dtype=np.float64) / fs_u
                     iq_u *= np.exp(-2j * math.pi * df_corr * tv_u)
 
-        dec_u = max(1, int(round(fs_u / fs_e)))
-        nu_e = len(iq_u) // dec_u
         dt_corr = 0.0
-        if nu_e >= 64 and len(env_a) >= 64:
-            env_u = (np.abs(iq_u[: nu_e * dec_u]) ** 2).reshape(nu_e, dec_u).mean(axis=1)
-            env_u = (env_u - float(np.mean(env_u))) / (float(np.std(env_u)) + 1e-12)
+        if len(iq_u) >= max(64, int(round(64 * fs_u / fs_e))) and len(env_a) >= 64:
+            env_u, _ = decimate_power_envelope(iq_u, fs_u, fs_e)
             n_c = min(len(env_a), len(env_u))
             n_fft_e = 1 << int(math.ceil(math.log2(2 * n_c)))
             max_lag = min(n_c // 2 - 2, int(round(0.85 * fs_e)))
@@ -3832,10 +4002,19 @@ def resolve_station_specs(args: argparse.Namespace, default_freq_hz: float, defa
     """Merge explicit --stations, --stations-file, and --auto-global directory discovery (max_stations=0 uses all online nodes)."""
     specs: list[str] = [str(s).lstrip("\ufeff").strip() for s in (getattr(args, "stations", None) or []) if str(s).strip()]
     if getattr(args, "stations_file", None):
-        for ln in pathlib.Path(args.stations_file).read_text(encoding="utf-8-sig").splitlines():
-            s_ln = ln.strip()
-            if s_ln and not s_ln.startswith("#"):
-                specs.append(s_ln)
+        sf_p = pathlib.Path(args.stations_file)
+        if sf_p.suffix.lower() == ".json":
+            d_sf = json.loads(sf_p.read_text(encoding="utf-8-sig"))
+            for st_item in d_sf.get("stations", []):
+                if "spec" in st_item:
+                    specs.append(str(st_item["spec"]))
+                elif "file" in st_item:
+                    specs.append(f"{float(st_item['lat']):.5f},{float(st_item['lon']):.5f},{sf_p.parent / st_item['file']}")
+        else:
+            for ln in sf_p.read_text(encoding="utf-8-sig").splitlines():
+                s_ln = ln.strip()
+                if s_ln and not s_ln.startswith("#"):
+                    specs.append(s_ln)
     if getattr(args, "auto_global", False):
         disc = discover_global_receivers(
             default_freq_hz,
@@ -3843,6 +4022,11 @@ def resolve_station_specs(args: argparse.Namespace, default_freq_hz: float, defa
             network=str(getattr(args, "network", "all")),
             max_stations=int(getattr(args, "max_stations", 0)),
             min_spacing_km=float(getattr(args, "min_spacing_km", 0.0)),
+            require_gps=bool(getattr(args, "gps_only", False)),
+            genuine_kiwi=bool(getattr(args, "genuine_kiwi", False)),
+            bbox=_parse_bbox_spec(getattr(args, "bbox", None)),
+            near_target=_parse_near_spec(getattr(args, "near", None)),
+            azimuth_target=_parse_lat_lon_pair(getattr(args, "target", None)),
         )
         specs.extend(d["spec"] for d in disc)
     return specs
@@ -3870,25 +4054,99 @@ def load_station_cohort(specs: list[str], loader_fn, max_parallel: int = 28) -> 
         return [r for r in pool.map(_safe_one, specs) if r is not None]
 
 
+def align_utc_streams(records: list[dict], min_overlap_s: float = 3.0) -> tuple[float | None, float | None]:
+    """Sub-sample Kaiser-sinc align all UTC-disciplined IQ streams in records onto the maximum-coverage overlap window."""
+    utc_r = [r for r in records if r.get("has_utc") and "iq" in r and len(r["iq"]) >= 32]
+    if len(utc_r) < 2:
+        return None, None
+    t0s = np.array([float(r["t0"]) for r in utc_r], dtype=np.float64)
+    t1s = np.array([float(r["t0"]) + (len(r["iq"]) - 9.0) / float(r["fs"]) for r in utc_r], dtype=np.float64)
+    cand_a = np.unique(np.round(t0s, 3))
+    cand_b = np.unique(np.round(t1s, 3))
+    best_win: tuple[float, float, float] | None = None
+    for a in cand_a:
+        for b in cand_b:
+            dur = float(b - a)
+            if dur < min_overlap_s:
+                continue
+            n_cov = int(np.sum((t0s <= a + 1e-4) & (t1s >= b - 1e-4)))
+            if n_cov >= 2:
+                sc = n_cov * math.sqrt(dur)
+                if best_win is None or sc > best_win[0]:
+                    best_win = (sc, float(a), float(b))
+    if best_win is None:
+        return None, None
+    _, tw0, tw1 = best_win
+    fs_common = float(np.median([float(r["fs"]) for r in utc_r]))
+    nc = int(math.floor((tw1 - tw0) * fs_common))
+    if nc < 32:
+        return None, None
+    for r in utc_r:
+        t_sh = tw0 - float(r["t0"])
+        t_end_r = float(r["t0"]) + (len(r["iq"]) - 9.0) / float(r["fs"])
+        if t_sh >= -1e-4 and t_end_r >= tw1 - 1e-4:
+            if abs(t_sh) <= 1e-7 and abs(float(r["fs"]) - fs_common) <= 1e-5 and len(r["iq"]) >= nc:
+                r["iq"] = r["iq"][:nc]
+            else:
+                r["iq"] = kaiser_sinc_resample(r["iq"], float(r["fs"]), fs_common, t0_shift_s=max(0.0, t_sh), n_out=nc)
+            r["fs"] = fs_common
+            r["rate_hz"] = fs_common
+            r["t0"] = tw0
+            r["aligned_common"] = True
+    return tw0, tw0 + nc / fs_common
+
+
 def run_harvest(args: argparse.Namespace) -> dict:
-    """Harvest the maximum reachable global pool of KiwiSDR + SpyServer streams in bounded-concurrency waves with crystal deskewing."""
+    """Harvest synchronized multi-station KiwiSDR + SpyServer IQ cohorts with Kaiser-sinc UTC alignment and crystal deskewing."""
     f_hz = float(args.freq_mhz) * 1.0e6 if getattr(args, "freq_mhz", None) is not None else float(args.freq_khz) * 1000.0
     dur_s = float(args.seconds)
     max_par = max(2, int(args.max_parallel))
-    cands = discover_global_receivers(
-        f_hz,
-        seconds=dur_s,
-        network=str(args.network),
-        max_stations=int(args.max_stations),
-        min_spacing_km=float(args.min_spacing_km),
-        require_gps=bool(args.gps_only),
+    explicit_specs = resolve_station_specs(
+        argparse.Namespace(stations=getattr(args, "stations", []), stations_file=getattr(args, "stations_file", None), auto_global=False),
+        default_freq_hz=f_hz,
+        default_seconds=dur_s,
     )
+    if explicit_specs:
+        cands = []
+        for sp in explicit_specs:
+            pts = sp.split(",", 2)
+            if len(pts) != 3:
+                continue
+            la_c, lo_c, u_str = float(pts[0]), float(pts[1]), pts[2].strip()
+            up = urllib.parse.urlparse(u_str)
+            net_c = "kiwi" if u_str.startswith("kiwi://") else ("spyserver" if u_str.startswith("spyserver://") else "file")
+            port_c = int(up.port or (8073 if net_c == "kiwi" else 5555))
+            cands.append({
+                "net": net_c,
+                "hw_class": ("kiwi_122m" if port_c in (8888, 18073) else ("kiwi_66m" if net_c == "kiwi" else net_c)),
+                "host": up.hostname or pathlib.Path(u_str).name,
+                "port": port_c,
+                "lat": la_c,
+                "lon": lo_c,
+                "has_gps": net_c == "kiwi",
+                "free_slots": 2,
+                "uri": u_str,
+                "spec": sp,
+            })
+    else:
+        cands = discover_global_receivers(
+            f_hz,
+            seconds=dur_s,
+            network=str(args.network),
+            max_stations=int(args.max_stations),
+            min_spacing_km=float(args.min_spacing_km),
+            require_gps=bool(args.gps_only),
+            genuine_kiwi=bool(getattr(args, "genuine_kiwi", False)),
+            bbox=_parse_bbox_spec(getattr(args, "bbox", None)),
+            near_target=_parse_near_spec(getattr(args, "near", None)),
+            azimuth_target=_parse_lat_lon_pair(getattr(args, "target", None)),
+        )
     if not cands:
         raise SystemExit(f"No reachable online public receivers found covering {f_hz / 1e3:.1f} kHz")
 
     out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    anchors_pool = [c for c in cands if c["has_gps"] and c["free_slots"] >= 2][:3]
+    anchors_pool = [c for c in cands if c["has_gps"] and c.get("free_slots", 1) >= 2][:3]
     rest_pool = [c for c in cands if c not in anchors_pool]
     if len(cands) <= max_par or not anchors_pool:
         waves = [cands[i : i + max_par] for i in range(0, len(cands), max_par)]
@@ -3896,11 +4154,27 @@ def run_harvest(args: argparse.Namespace) -> dict:
         step_w = max(1, max_par - len(anchors_pool))
         waves = [anchors_pool + rest_pool[i : i + step_w] for i in range(0, len(rest_pool), step_w)]
 
+    gen_only = bool(getattr(args, "genuine_kiwi", False))
+
     def _cap_cand(c: dict) -> dict | None:
         try:
             if c["net"] == "kiwi":
-                iq_v, fs_v, t0_v, gps_ok = capture_kiwisdr_iq(c["host"], c["port"], f_hz / 1000.0, dur_s, return_gps_flag=True)  # type: ignore[misc]
-                return {**c, "iq": iq_v.astype(np.complex128), "fs": float(fs_v), "t0": float(t0_v), "has_gps": bool(gps_ok), "has_utc": bool(gps_ok)}
+                iq_v, fs_v, t0_v, meta_k = capture_kiwisdr_iq(c["host"], c["port"], f_hz / 1000.0, dur_s, return_meta=True)
+                if gen_only and meta_k["hw_class"] == "kiwi_122m":
+                    return None
+                if bool(args.gps_only) and not meta_k["has_gps"]:
+                    return None
+                return {
+                    **c,
+                    "iq": iq_v.astype(np.complex128),
+                    "fs": float(fs_v),
+                    "t0": float(t0_v),
+                    "has_gps": bool(meta_k["has_gps"]),
+                    "has_utc": bool(meta_k["has_gps"]),
+                    "hw_class": meta_k["hw_class"],
+                    "sr_adc_hz": meta_k["sr_adc_hz"],
+                    "gps_jitter_us": meta_k["gps_jitter_us"],
+                }
             iq_v, fs_v, t0_v, _ = load_iq_source(c["uri"], default_rate_hz=48_000.0)
             return {**c, "iq": iq_v.astype(np.complex128), "fs": float(fs_v), "t0": float(t0_v), "has_gps": False, "has_utc": False}
         except Exception:
@@ -3909,26 +4183,18 @@ def run_harvest(args: argparse.Namespace) -> dict:
     saved_specs: list[str] = []
     manifest_nodes: list[dict] = []
     seen_hosts: set[tuple[str, int]] = set()
+    min_ov = max(2.5, min(6.0, 0.45 * dur_s))
     for w_idx, w_cands in enumerate(waves):
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_par, len(w_cands))) as pool:
             got_w = [r for r in pool.map(_cap_cand, w_cands) if r is not None]
         if not got_w:
             continue
         deskew_unlocked_streams(got_w)
-        utc_r = [r for r in got_w if r.get("has_utc")]
-        if len(utc_r) >= 2:
-            t0_arr = np.array([r["t0"] for r in utc_r])
-            t1_arr = np.array([r["t0"] + len(r["iq"]) / r["fs"] for r in utc_r])
-            tw0, tw1 = float(np.percentile(t0_arr, 80)), float(np.percentile(t1_arr, 20))
-            if tw1 - tw0 >= 3.0:
-                for r in got_w:
-                    if r.get("has_utc") and r["t0"] <= tw0 and (r["t0"] + len(r["iq"]) / r["fs"]) >= tw1:
-                        i0 = max(0, int(round((tw0 - r["t0"]) * r["fs"])))
-                        nc = int(round((tw1 - tw0) * r["fs"]))
-                        r["iq"] = r["iq"][i0 : i0 + nc]
-                        r["t0"] = tw0
+        tw0, tw1 = align_utc_streams(got_w, min_overlap_s=min_ov)
         for r in got_w:
-            hk = (r["host"], int(r["port"]))
+            if tw0 is not None and r.get("has_utc") and not r.get("aligned_common"):
+                continue
+            hk = (str(r["host"]), int(r["port"]))
             if hk in seen_hosts:
                 continue
             seen_hosts.add(hk)
@@ -3940,10 +4206,16 @@ def run_harvest(args: argparse.Namespace) -> dict:
                 "index": idx_n,
                 "wave": w_idx,
                 "net": r["net"],
+                "hw_class": r.get("hw_class", r["net"]),
+                "host": r["host"],
+                "port": int(r["port"]),
                 "lat": r["lat"],
                 "lon": r["lon"],
-                "fs_hz": r["fs"],
-                "t0_utc": round(float(r["t0"]), 6),
+                "fs_hz": float(r["fs"]),
+                "sr_adc_hz": r.get("sr_adc_hz"),
+                "gps_jitter_us": r.get("gps_jitter_us"),
+                "t0_utc": round(float(r["t0"]), 7),
+                "aligned_common": bool(r.get("aligned_common", False)),
                 "gps_locked": bool(r["has_gps"]),
                 "deskew_hz": r.get("deskew_hz", 0.0),
                 "samples": int(len(r["iq"])),
@@ -3961,6 +4233,7 @@ def run_harvest(args: argparse.Namespace) -> dict:
         "stations_captured": len(saved_specs),
         "baselines_unlocked": len(saved_specs) * (len(saved_specs) - 1) // 2,
         "gps_disciplined_count": sum(1 for m in manifest_nodes if m["gps_locked"]),
+        "genuine_66m_count": sum(1 for m in manifest_nodes if m.get("hw_class") == "kiwi_66m"),
         "crystal_deskewed_count": sum(1 for m in manifest_nodes if not m["gps_locked"]),
         "stations_file": str(st_txt),
         "manifest_file": str(mf_path),
@@ -4038,10 +4311,125 @@ def _load_uncontrolled_station(spec: str, default_rate_hz: float = 48_000.0) -> 
         segs = [x for x in u.path.split("/") if x]
         f_khz = float(segs[0]) if segs else 14074.0
         dur_s = float(segs[1]) if len(segs) > 1 else 6.0
-        iq, fs, t0_f, gps_ok = capture_kiwisdr_iq(u.hostname or "localhost", u.port or 8073, f_khz, dur_s, return_gps_flag=True)  # type: ignore[misc]
-        return {"lat": s_lat, "lon": s_lon, "iq": iq, "fs": fs, "rate_hz": fs, "t0": t0_f, "f_mhz": f_khz / 1000.0, "has_gps": bool(gps_ok), "has_utc": bool(gps_ok)}
+        iq, fs, t0_f, meta_k = capture_kiwisdr_iq(u.hostname or "localhost", u.port or 8073, f_khz, dur_s, return_meta=True)
+        return {
+            "lat": s_lat,
+            "lon": s_lon,
+            "host": f"{u.hostname}:{u.port or 8073}",
+            "iq": iq,
+            "fs": fs,
+            "rate_hz": fs,
+            "t0": t0_f,
+            "f_mhz": f_khz / 1000.0,
+            "has_gps": bool(meta_k["has_gps"]),
+            "has_utc": bool(meta_k["has_gps"]),
+            "hw_class": meta_k["hw_class"],
+        }
     iq, fs, t0_f, f_mhz = load_iq_source(src, default_rate_hz=default_rate_hz)
-    return {"lat": s_lat, "lon": s_lon, "iq": iq, "fs": fs, "rate_hz": fs, "t0": t0_f, "f_mhz": f_mhz, "has_gps": False, "has_utc": False}
+    return {"lat": s_lat, "lon": s_lon, "host": pathlib.Path(src).name, "iq": iq, "fs": fs, "rate_hz": fs, "t0": t0_f, "f_mhz": f_mhz, "has_gps": False, "has_utc": False, "hw_class": "generic"}
+
+
+def load_cohort_records(
+    args: argparse.Namespace,
+    default_freq_hz: float = 14_074_000.0,
+    default_rate_hz: float = 48_000.0,
+) -> tuple[list[dict], float]:
+    """Unified cohort loader preserving manifest.json GPSDO UTC epochs, ADC hardware classes, and common-grid alignment."""
+    gen_only = bool(getattr(args, "genuine_kiwi", False))
+    cohort_arg = getattr(args, "cohort", None)
+    mf_path: pathlib.Path | None = None
+    if cohort_arg:
+        cp = pathlib.Path(cohort_arg)
+        mf_path = (cp / "manifest.json") if cp.is_dir() else cp
+        if not mf_path.is_file() and cp.is_dir() and (cp / "meta.json").is_file():
+            mf_path = cp / "meta.json"
+    elif getattr(args, "stations_file", None):
+        sf_cand = pathlib.Path(args.stations_file)
+        if sf_cand.is_file() and (sf_cand.parent / "manifest.json").is_file():
+            mf_path = sf_cand.parent / "manifest.json"
+
+    if mf_path is not None and mf_path.is_file():
+        mf = json.loads(mf_path.read_text(encoding="utf-8-sig"))
+        f_hz = float(mf.get("freq_hz") or (float(mf["freq_khz"]) * 1000.0 if "freq_khz" in mf else default_freq_hz))
+        if getattr(args, "freq_mhz", None) is not None:
+            f_hz = float(args.freq_mhz) * 1.0e6
+        bbox_f = _parse_bbox_spec(getattr(args, "bbox", None))
+        near_f = _parse_near_spec(getattr(args, "near", None))
+        base_d = mf_path.parent
+        recs: list[dict] = []
+        for m in mf.get("stations", []):
+            la_m, lo_m = float(m["lat"]), float(m["lon"])
+            if bbox_f is not None:
+                if not (bbox_f[0] <= la_m <= bbox_f[1] and ((bbox_f[2] <= lo_m <= bbox_f[3]) if bbox_f[2] <= bbox_f[3] else (lo_m >= bbox_f[2] or lo_m <= bbox_f[3]))):
+                    continue
+            if near_f is not None and geodesic_distance_km(la_m, lo_m, near_f[0], near_f[1]) > near_f[2]:
+                continue
+            hw_c = str(m.get("hw_class") or ("kiwi_122m" if int(m.get("port", 8073)) in (8888, 18073) else "kiwi_66m"))
+            if gen_only and hw_c == "kiwi_122m":
+                continue
+            f_name = m.get("file") or f"rx_{int(m['index']):04d}.cf32"
+            p_iq = base_d / f_name
+            if not p_iq.is_file():
+                p_iq = base_d / f"rx_{int(m['index']):03d}.cf32"
+            iq = load_iq_samples(p_iq)
+            iq = iq - np.mean(iq)
+            fs_v = float(m.get("fs_hz") or m.get("fs") or default_rate_hz)
+            t0_v = float(m.get("t0_utc") or m.get("t0") or 0.0)
+            gps_ok = bool(m.get("gps_locked", m.get("has_gps", True)))
+            recs.append({
+                "index": int(m.get("index", len(recs))),
+                "host": str(m.get("host", p_iq.stem)),
+                "lat": float(m["lat"]),
+                "lon": float(m["lon"]),
+                "iq": iq,
+                "fs": fs_v,
+                "rate_hz": fs_v,
+                "t0": t0_v,
+                "f_mhz": f_hz / 1.0e6,
+                "has_gps": gps_ok,
+                "has_utc": gps_ok or (m.get("deskew_hz", 0.0) != 0.0),
+                "hw_class": hw_c,
+            })
+        if len(recs) >= 2:
+            t0_vals = {round(float(r["t0"]), 5) for r in recs}
+            if len(t0_vals) > 1:
+                align_utc_streams(recs, min_overlap_s=2.5)
+        win_arg = tuple(float(x) for x in args.window_s) if getattr(args, "window_s", None) else None
+        return _apply_cohort_window(recs, win_arg), f_hz
+
+    f_hz = float(args.freq_mhz) * 1.0e6 if getattr(args, "freq_mhz", None) is not None else (float(args.freq_khz) * 1000.0 if getattr(args, "freq_khz", None) is not None else default_freq_hz)
+    spec_list = resolve_station_specs(args, default_freq_hz=f_hz, default_seconds=float(getattr(args, "seconds", 8.0)))
+    stations = load_station_cohort(spec_list, lambda s: _load_uncontrolled_station(s, default_rate_hz=default_rate_hz), max_parallel=int(getattr(args, "max_parallel", 28)))
+    if gen_only:
+        stations = [s for s in stations if s.get("hw_class") != "kiwi_122m"]
+    if stations and all("iq" in st for st in stations):
+        deskew_unlocked_streams(stations)
+        align_utc_streams(stations, min_overlap_s=2.5)
+        for st in stations:
+            st["rate_hz"] = float(st["fs"])
+            if st.get("f_mhz") and f_hz == default_freq_hz and getattr(args, "freq_mhz", None) is None:
+                f_hz = float(st["f_mhz"]) * 1.0e6
+    win_arg = tuple(float(x) for x in args.window_s) if getattr(args, "window_s", None) else None
+    return _apply_cohort_window(stations, win_arg), f_hz
+
+
+def _apply_cohort_window(recs: list[dict], window_s: tuple[float, float] | None) -> list[dict]:
+    if window_s is None or not recs:
+        return recs
+    w0, w1 = max(0.0, float(window_s[0])), float(window_s[1])
+    if w1 <= w0 + 0.15:
+        return recs
+    out_r: list[dict] = []
+    for r in recs:
+        if "iq" not in r:
+            out_r.append(r)
+            continue
+        fs_r = float(r["fs"])
+        i0 = max(0, int(round(w0 * fs_r)))
+        i1 = min(len(r["iq"]), int(round(w1 * fs_r)))
+        if i1 - i0 >= 64:
+            out_r.append({**r, "iq": r["iq"][i0:i1], "t0": float(r.get("t0", 0.0)) + i0 / fs_r})
+    return out_r
 
 
 def wgs84_surface_grid_ecef(lats_deg: np.ndarray, lons_deg: np.ndarray) -> np.ndarray:
@@ -4340,27 +4728,782 @@ def solve_zero_anchor_slam(args: argparse.Namespace) -> dict:
     }
 
 
+def extract_subband_iq(
+    iq: np.ndarray,
+    fs_hz: float,
+    bandpass_hz: tuple[float, float] | None = None,
+    notch_hz: tuple[float, float] | None = None,
+    min_fs_sub: float = 2400.0,
+) -> tuple[np.ndarray, float, float]:
+    """Alias-free FFT bandpass isolation, baseband centering, and decimation returning (z_sub, fs_sub, snr_db)."""
+    z = np.asarray(iq, dtype=np.complex64)
+    z = z - np.mean(z)
+    n = len(z)
+    if n < 32:
+        return z.astype(np.complex64), float(fs_hz), 0.0
+    if bandpass_hz is None:
+        lo_hz, hi_hz = -0.45 * float(fs_hz), +0.45 * float(fs_hz)
+    else:
+        lo_hz, hi_hz = float(bandpass_hz[0]), float(bandpass_hz[1])
+    bw_hz = max(40.0, hi_hz - lo_hz)
+    f_mid = 0.5 * (lo_hz + hi_hz)
+    fg = np.fft.fftfreq(n, 1.0 / float(fs_hz))
+    X = np.fft.fft(z)
+    sp = np.abs(X) ** 2
+    in_m = (fg >= lo_hz) & (fg <= hi_hz)
+    if notch_hz is not None:
+        in_m &= ~((fg >= float(notch_hz[0])) & (fg <= float(notch_hz[1])))
+    out_m = (np.abs(fg) >= min(120.0, 0.05 * float(fs_hz))) & (~((fg >= lo_hz) & (fg <= hi_hz)))
+    fl_val = float(np.median(sp[out_m])) if np.any(out_m) else float(np.percentile(sp, 25))
+    pk_val = float(np.percentile(sp[in_m], 99.2)) if np.any(in_m) else fl_val
+    snr_db = 10.0 * math.log10((pk_val + 1e-12) / (fl_val + 1e-12))
+
+    zb = np.fft.ifft(np.where(in_m, X, 0.0))
+    if abs(f_mid) > 1e-3:
+        zb = zb * np.exp((-2j * math.pi * f_mid / float(fs_hz)) * np.arange(n, dtype=np.float64))
+    dec = max(1, int(math.floor(float(fs_hz) / max(float(min_fs_sub), 1.6 * bw_hz))))
+    fs_sub = float(fs_hz) / float(dec)
+    nd = n // dec
+    if dec > 1 and nd >= 32:
+        Xb = np.fft.fftshift(np.fft.fft(zb[: nd * dec]))
+        c0 = (nd * dec) // 2 - nd // 2
+        z_sub = np.fft.ifft(np.fft.ifftshift(Xb[c0 : c0 + nd])) * (1.0 / dec)
+    else:
+        z_sub = zb[:nd]
+        fs_sub = float(fs_hz)
+    std_z = float(np.std(z_sub))
+    if std_z > 1e-12:
+        z_sub = z_sub / std_z
+    return z_sub.astype(np.complex64), fs_sub, snr_db
+
+
+def inspect_passband(
+    records: list[dict],
+    f_center_hz: float = 0.0,
+    min_snr_db: float = 6.0,
+    merge_gap_hz: float = 200.0,
+) -> dict:
+    """Multi-station passband discovery, Gabor RMS bandwidth CRLB, Spectral Kurtosis, and cyclostationary rate analyzer."""
+    iq_recs = [r for r in records if "iq" in r and len(r["iq"]) >= 512]
+    if not iq_recs:
+        raise SystemExit("inspect requires at least one IQ stream or cohort")
+    fs = float(iq_recs[0]["fs"])
+    n_min = min(len(r["iq"]) for r in iq_recs)
+    nfft = min(4096, max(256, 1 << int(math.floor(math.log2(max(256, n_min // 8))))))
+    step = max(64, nfft // 2)
+    f_grid = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / fs))
+    df_bin = fs / float(nfft)
+    win = np.hanning(nfft).astype(np.float64)[None, :]
+
+    ex_list: list[np.ndarray] = []
+    sk_list: list[np.ndarray] = []
+    psd_lin_list: list[np.ndarray] = []
+    fl_lin_list: list[np.ndarray] = []
+    n_blk_f = 16
+    c0_fl = int(round(0.11 * nfft))
+    c1_fl = nfft - c0_fl
+    n_core_fl = ((c1_fl - c0_fl) // n_blk_f) * n_blk_f
+    c1_fl = c0_fl + n_core_fl
+    blk_w = n_core_fl // n_blk_f
+    x_blk = np.linspace(-0.78, 0.78, n_blk_f)
+    x_full = np.linspace(-1.0, 1.0, nfft)
+
+    for r in iq_recs:
+        z = np.asarray(r["iq"][:n_min], dtype=np.complex128)
+        z -= np.mean(z)
+        starts = list(range(0, len(z) - nfft + 1, step))
+        frames = np.stack([z[s : s + nfft] for s in starts], axis=0) * win
+        P = np.abs(np.fft.fftshift(np.fft.fft(frames, axis=1), axes=1)) ** 2
+        m_fr = float(len(starts))
+        s_mean = np.mean(P, axis=0)
+        mid = nfft // 2
+        s_mean[mid - 1 : mid + 2] = np.median(s_mean[max(0, mid - 8) : min(nfft, mid + 9)])
+        s_db = 10.0 * np.log10(s_mean + 1e-18)
+        y_blk = np.percentile(s_db[c0_fl:c1_fl].reshape(n_blk_f, blk_w), 22, axis=1)
+        fl_db = np.polyval(np.polyfit(x_blk, y_blk, 2), x_full)
+        fl_lin = 10.0 ** (fl_db / 10.0)
+        ex_db = s_db - fl_db
+        sk_f = (m_fr / (m_fr + 1.0)) * (np.mean(P * P, axis=0) / (s_mean * s_mean + 1e-30) - 2.0) if m_fr >= 4 else np.zeros(nfft)
+        ex_list.append(ex_db)
+        sk_list.append(sk_f)
+        psd_lin_list.append(s_mean)
+        fl_lin_list.append(fl_lin)
+
+    ex_mat = np.stack(ex_list, axis=0)
+    sk_mat = np.stack(sk_list, axis=0)
+    valid_edge = np.abs(f_grid) <= 0.39 * fs
+    n_rx = len(iq_recs)
+    min_rx_hit = 1 if n_rx < 3 else max(2, min(4, (len(records) + 2) // 3))
+    rx_hits = np.sum(ex_mat >= float(min_snr_db), axis=0)
+    net_ex = np.percentile(ex_mat, 75, axis=0) if n_rx >= 3 else np.max(ex_mat, axis=0)
+    active_bins = np.where(valid_edge & (rx_hits >= min_rx_hit) & (net_ex >= float(min_snr_db)))[0]
+
+    signals_out: list[dict] = []
+    if len(active_bins) > 0:
+        max_gap_bins = max(2, int(round(float(merge_gap_hz) / df_bin)))
+        groups: list[tuple[int, int]] = []
+        g0 = int(active_bins[0])
+        gp = g0
+        for bi in active_bins[1:]:
+            b_int = int(bi)
+            # Do not merge two narrow pure-CW carriers separated by >= 75 Hz
+            prev_cw = (gp - g0 <= 4) and (float(np.median(sk_mat[:, g0 : gp + 1])) < -0.30)
+            if (b_int - gp) <= (max(2, int(round(65.0 / df_bin))) if prev_cw else max_gap_bins):
+                gp = b_int
+            else:
+                groups.append((g0, gp))
+                g0 = gp = b_int
+        groups.append((g0, gp))
+
+        for b_lo, b_hi in groups:
+            raw_lo, raw_hi = float(f_grid[b_lo]), float(f_grid[b_hi])
+            raw_bw = max(df_bin, raw_hi - raw_lo + df_bin)
+            pad_hz = min(400.0, max(55.0, 0.22 * raw_bw))
+            lo_p = max(-0.405 * fs, raw_lo - pad_hz)
+            hi_p = min(+0.405 * fs, raw_hi + pad_hz)
+            seg_snrs = np.max(ex_mat[:, b_lo : b_hi + 1], axis=1)
+            heard_idx = np.where(seg_snrs >= float(min_snr_db))[0]
+            if len(heard_idx) < min_rx_hit:
+                continue
+            best_k = int(heard_idx[int(np.argmax(seg_snrs[heard_idx]))])
+            w_sig = np.maximum(0.0, psd_lin_list[best_k][b_lo : b_hi + 1] - fl_lin_list[best_k][b_lo : b_hi + 1])
+            w_sum = float(np.sum(w_sig)) + 1e-30
+            f_seg = f_grid[b_lo : b_hi + 1]
+            f_cent = float(np.sum(f_seg * w_sig) / w_sum)
+            # Threshold at -20 dB of segment peak when computing Gabor RMS bandwidth so flat noise skirts never inflate beta_rms
+            w_core = np.where(w_sig >= 0.01 * float(np.max(w_sig)), w_sig, 0.0)
+            gabor_bw = math.sqrt(float(np.sum(((f_seg - f_cent) ** 2) * w_core) / (float(np.sum(w_core)) + 1e-30)))
+            med_snr_db = float(np.median(seg_snrs[heard_idx]))
+            snr_lin = min(1000.0, 10.0 ** (med_snr_db / 10.0))
+            crlb_us = 1.0e6 / (2.0 * math.pi * max(0.25, gabor_bw) * math.sqrt(2.0 * max(1.0, snr_lin)))
+            sk_med = float(np.median(sk_mat[heard_idx][:, int(np.argmax(w_sig)) + b_lo]))
+
+            # Blind cyclostationary modulation / frame / radar-sweep rate on best station
+            z_sub, fs_sub, _ = extract_subband_iq(iq_recs[best_k]["iq"][:n_min], fs, (lo_p, hi_p), min_fs_sub=max(800.0, 2.2 * (hi_p - lo_p)))
+            cyc_hz, cyc_snr_db = None, 0.0
+            if len(z_sub) >= 256:
+                env_c = np.abs(z_sub).astype(np.float64) ** 2
+                env_c -= np.mean(env_c)
+                fm_c = np.angle(z_sub[1:] * np.conj(z_sub[:-1])).astype(np.float64)
+                fm_c = (fm_c - np.mean(fm_c)) ** 2
+                fm_c -= np.mean(fm_c)
+                for feat in (env_c, fm_c):
+                    nf_c = len(feat)
+                    fc_grid = np.fft.rfftfreq(nf_c, 1.0 / fs_sub)
+                    sp_c = np.abs(np.fft.rfft(feat * np.hanning(nf_c))) ** 2
+                    m_cyc = (fc_grid >= max(0.8, 4.0 * fs_sub / nf_c)) & (fc_grid <= min(1200.0, 0.42 * fs_sub))
+                    if np.sum(m_cyc) >= 8:
+                        c_idx = np.where(m_cyc)[0]
+                        ic_pk = int(c_idx[int(np.argmax(sp_c[c_idx]))])
+                        loc_fl = float(np.median(sp_c[max(c_idx[0], ic_pk - 24) : min(c_idx[-1] + 1, ic_pk + 25)])) + 1e-30
+                        snr_c = 10.0 * math.log10(float(sp_c[ic_pk]) / loc_fl + 1e-18)
+                        if snr_c > cyc_snr_db:
+                            cyc_snr_db = snr_c
+                            cyc_hz = float(fc_grid[ic_pk]) + refined_subbin_delta(sp_c, ic_pk, log_domain=True) * (fs_sub / float(nf_c))
+                if cyc_snr_db < 9.5:
+                    cyc_hz = None
+
+            if gabor_bw < 5.5 and raw_bw < 35.0:
+                em_cls, rec_m = "UNMODULATED_CW", "fdoa_only"
+            elif raw_bw >= 2200.0 and cyc_hz is not None and 5.0 <= cyc_hz <= 120.0:
+                em_cls, rec_m = "SWEEP_OTHR_FMCW", "caf"
+            elif sk_med >= 0.65:
+                em_cls, rec_m = "PULSED_OR_BURST", "caf"
+            elif sk_med <= -0.22 and raw_bw <= 1200.0:
+                em_cls, rec_m = "FSK_OR_MSK", "fm"
+            elif raw_bw <= 3600.0:
+                em_cls, rec_m = "TONE_COMB_OR_SSB", "caf"
+            else:
+                em_cls, rec_m = "WIDEBAND_MOD", "caf"
+
+            # Detect distinct burst epochs [t0_s, t1_s] when emission is pulsed/TDMA (sk_med >= 1.2)
+            burst_wins: list[list[float]] = []
+            if sk_med >= 1.2 and len(z_sub) >= int(0.8 * fs_sub):
+                blk_e = max(16, int(round(0.08 * fs_sub)))
+                nb_e = len(z_sub) // blk_e
+                if nb_e >= 8:
+                    p_tr = np.mean((np.abs(z_sub[: nb_e * blk_e]) ** 2).reshape(nb_e, blk_e), axis=1)
+                    thr_b = float(np.percentile(p_tr, 35)) * 2.8 + 1e-12
+                    act_b = p_tr >= thr_b
+                    in_b, b_st = False, 0
+                    for bi_t, flag_b in enumerate(act_b):
+                        if flag_b and not in_b:
+                            in_b, b_st = True, bi_t
+                        elif (not flag_b) and in_b:
+                            in_b = False
+                            if (bi_t - b_st) * (blk_e / fs_sub) >= 0.35:
+                                burst_wins.append([round(max(0.0, (b_st - 1) * blk_e / fs_sub), 2), round(min(n_min / fs, (bi_t + 1) * blk_e / fs_sub), 2)])
+                    if in_b and (nb_e - b_st) * (blk_e / fs_sub) >= 0.35:
+                        burst_wins.append([round(max(0.0, (b_st - 1) * blk_e / fs_sub), 2), round(n_min / fs, 2)])
+
+            signals_out.append({
+                "freq_khz": round((f_center_hz + f_cent) / 1000.0, 3) if f_center_hz > 0 else round(f_cent / 1000.0, 3),
+                "offset_hz": round(f_cent, 1),
+                "occupied_bw_hz": round(raw_bw, 1),
+                "gabor_bw_hz": round(gabor_bw, 2),
+                "tdoa_crlb_us": round(crlb_us, 1),
+                "tdoa_viable": bool(gabor_bw >= 6.0 and len(heard_idx) >= min(4, n_rx)),
+                "bandpass_hz": [round(lo_p, 1), round(hi_p, 1)],
+                "stations_heard": int(len(heard_idx)),
+                "median_snr_db": round(med_snr_db, 2),
+                "max_snr_db": round(float(np.max(seg_snrs[heard_idx])), 2),
+                "spectral_kurtosis": round(sk_med, 3),
+                "cyclic_rate_hz": (round(cyc_hz, 3) if cyc_hz is not None else None),
+                "cyclic_snr_db": round(cyc_snr_db, 2),
+                "burst_windows_s": burst_wins,
+                "emission_class": em_cls,
+                "recommended_correlator": rec_m,
+            })
+
+    signals_out.sort(key=lambda s: (1 if s["tdoa_viable"] else 0, s["stations_heard"], s["median_snr_db"]), reverse=True)
+    return {
+        "mode": "PASSBAND_SIGNAL_INSPECTOR",
+        "center_freq_hz": f_center_hz,
+        "sample_rate_hz": fs,
+        "duration_seconds": round(n_min / fs, 2),
+        "stations_inspected": n_rx,
+        "signals_detected": len(signals_out),
+        "signals": signals_out,
+    }
+
+
+def solve_inspect(args: argparse.Namespace) -> dict:
+    """CLI entrypoint for granular passband signal discovery, Gabor CRLB scoring, and cyclostationary classification."""
+    src_in = getattr(args, "input_source", None)
+    def_fs = float(getattr(args, "rate_hz", 48_000))
+    if src_in and not getattr(args, "cohort", None):
+        sp = pathlib.Path(str(src_in))
+        if sp.is_dir() or sp.name in ("manifest.json", "meta.json"):
+            args.cohort = str(sp)
+            recs, f_hz = load_cohort_records(args, default_freq_hz=0.0, default_rate_hz=def_fs)
+        else:
+            iq, fs, t0, uri_mhz = load_iq_source(str(src_in), default_rate_hz=def_fs)
+            f_hz = float(args.freq_mhz) * 1.0e6 if getattr(args, "freq_mhz", None) is not None else ((uri_mhz or 0.0) * 1.0e6)
+            recs = [{"lat": 0.0, "lon": 0.0, "iq": iq, "fs": fs, "t0": t0}]
+    else:
+        recs, f_hz = load_cohort_records(args, default_freq_hz=0.0, default_rate_hz=def_fs)
+    return inspect_passband(recs, f_center_hz=f_hz, min_snr_db=float(getattr(args, "min_snr_db", 6.0)), merge_gap_hz=float(getattr(args, "merge_gap_hz", 200.0)))
+
+
+def closure_vet_baselines(
+    n_stations: int,
+    raw_pairs: list[dict],
+    tol_s: float = 0.00080,
+) -> tuple[list[dict], float, np.ndarray, list[int]]:
+    """2-core biconnected graph filter + Huber-IRLS potential projection enforcing exact triangle closure tau_ij + tau_jk - tau_ik = 0."""
+    if len(raw_pairs) < 3 or n_stations < 3:
+        return raw_pairs, 0.0, np.zeros(n_stations, dtype=np.float64), []
+
+    # Strip degree-1 dangling leaf edges so every retained baseline participates in at least one closed cycle
+    work = list(raw_pairs)
+    if n_stations >= 4:
+        changed = True
+        while changed and len(work) >= 3:
+            changed = False
+            deg: dict[int, int] = {}
+            for p in work:
+                deg[int(p["i"])] = deg.get(int(p["i"]), 0) + 1
+                deg[int(p["j"])] = deg.get(int(p["j"]), 0) + 1
+            pruned = [p for p in work if deg.get(int(p["i"]), 0) >= 2 and deg.get(int(p["j"]), 0) >= 2]
+            if len(pruned) < len(work) and len(pruned) >= 3:
+                work = pruned
+                changed = True
+
+    def _irls_potentials(edges: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+        m = len(edges)
+        a_m = np.zeros((m, n_stations), dtype=np.float64)
+        y_v = np.zeros(m, dtype=np.float64)
+        w_b = np.zeros(m, dtype=np.float64)
+        ref_node = int(edges[0]["i"])
+        for r_k, p in enumerate(edges):
+            a_m[r_k, int(p["i"])] = -1.0
+            a_m[r_k, int(p["j"])] = +1.0
+            y_v[r_k] = float(p["dt_s"])
+            w_b[r_k] = min(5.0, math.sqrt(max(1.0, float(p["z_sigma"]) / 5.0)))
+        free_cols = [k for k in range(n_stations) if k != ref_node]
+        a_sub = a_m[:, free_cols]
+        w = w_b.copy()
+        reg_i = 1e-6 * np.eye(len(free_cols))
+        t_sub = np.zeros(len(free_cols), dtype=np.float64)
+        for _ in range(14):
+            aw = a_sub * w[:, None]
+            t_sub = np.linalg.lstsq(aw.T @ aw + reg_i, aw.T @ (y_v * w), rcond=None)[0]
+            res = y_v - (a_sub @ t_sub)
+            w = w_b / np.sqrt(1.0 + (res / tol_s) ** 2)
+        t_all = np.zeros(n_stations, dtype=np.float64)
+        for c_i, st_i in enumerate(free_cols):
+            t_all[st_i] = float(t_sub[c_i])
+        return t_all, y_v - (a_sub @ t_sub)
+
+    t_pot, res_v = _irls_potentials(work)
+    # Identify rogue stations with broken PPS / clock jumps whose median incident closure error exceeds 2.6 * tol_s
+    dropped_sts: list[int] = []
+    if n_stations >= 5 and len(work) >= 6:
+        per_st_res: dict[int, list[float]] = {}
+        for p, rv in zip(work, res_v):
+            per_st_res.setdefault(int(p["i"]), []).append(abs(float(rv)))
+            per_st_res.setdefault(int(p["j"]), []).append(abs(float(rv)))
+        bad_cands = sorted([(float(np.median(v)), k) for k, v in per_st_res.items() if len(v) >= 2 and float(np.median(v)) > 2.6 * tol_s], reverse=True)
+        for _, bad_k in bad_cands[: max(1, n_stations // 5)]:
+            rem_edges = [p for p in work if int(p["i"]) != bad_k and int(p["j"]) != bad_k]
+            if len(rem_edges) >= 3:
+                work = rem_edges
+                dropped_sts.append(bad_k)
+        if dropped_sts:
+            t_pot, res_v = _irls_potentials(work)
+
+    vetted = []
+    inl_r = []
+    for p, rv in zip(work, res_v):
+        if abs(float(rv)) <= 2.25 * tol_s:
+            vetted.append({**p, "closure_err_ms": round(float(rv) * 1000.0, 4), "denoised_dt_s": round(float(t_pot[int(p['j'])] - t_pot[int(p['i'])]), 7)})
+            inl_r.append(float(rv))
+    clos_rms_ms = (math.sqrt(float(np.mean(np.square(inl_r)))) * 1000.0) if inl_r else 99.0
+    return vetted, clos_rms_ms, t_pot, dropped_sts
+
+
+def _off_causal_z_score(cc: np.ndarray, c_idx: np.ndarray, bg_mask: np.ndarray, fs_sub: float) -> tuple[int, float, float] | None:
+    if len(c_idx) < 3:
+        return None
+    pk_l = int(np.argmax(cc[c_idx]))
+    if pk_l == 0 or pk_l == len(c_idx) - 1:
+        return None
+    pk = int(c_idx[pk_l])
+    if np.sum(bg_mask) >= 16:
+        bg_vals = cc[bg_mask]
+    else:
+        excl = max(6, int(round(0.004 * fs_sub)))
+        idx_all = np.arange(len(cc))
+        bg_vals = cc[np.abs(idx_all - pk) > excl]
+    if len(bg_vals) < 8:
+        return None
+    med_bg = float(np.median(bg_vals))
+    mad_bg = float(np.median(np.abs(bg_vals - med_bg))) * 1.4826 + 1e-12
+    return pk, (float(cc[pk]) - med_bg) / mad_bg, refined_subbin_delta(cc, pk)
+
+
+def correlate_cohort(
+    records: list[dict],
+    bandpass_hz: tuple[float, float] | None = None,
+    notch_hz: tuple[float, float] | None = None,
+    method: str = "auto",
+    min_snr_db: float = 5.5,
+    min_z: float = 5.0,
+    env_lp_hz: float = 0.0,
+    closure_tol_ms: float = 0.85,
+) -> dict:
+    """Canonical multi-method baseline correlator (caf, scot, fm, hbt, auto) with 2-core triangle cycle-closure vetting."""
+    iq_recs = [r for r in records if "iq" in r and len(r["iq"]) >= 256]
+    if len(iq_recs) < 3:
+        raise SystemExit("correlate requires at least 3 stations with IQ streams")
+
+    fs_base = float(iq_recs[0]["fs"])
+    sub_sts: list[dict] = []
+    for r in iq_recs:
+        z_s, fs_s, snr_s = extract_subband_iq(r["iq"], float(r["fs"]), bandpass_hz=bandpass_hz, notch_hz=notch_hz, min_fs_sub=min(fs_base, 2400.0))
+        if snr_s >= float(min_snr_db):
+            sub_sts.append({
+                "host": str(r.get("host", f"rx_{len(sub_sts)}")),
+                "lat": float(r["lat"]),
+                "lon": float(r["lon"]),
+                "t0": float(r.get("t0", 0.0)),
+                "hw_class": str(r.get("hw_class", "kiwi_66m")),
+                "snr_db": snr_s,
+                "fs_sub": fs_s,
+                "z_d": z_s,
+            })
+
+    if len(sub_sts) < 3:
+        return {
+            "mode": "COHORT_BASELINE_CORRELATOR",
+            "method_used": method,
+            "stations_passing_snr": len(sub_sts),
+            "raw_baselines": 0,
+            "vetted_baselines": 0,
+            "closure_rms_ms": None,
+            "stations": [],
+            "baselines": [],
+        }
+
+    fs_sub = float(sub_sts[0]["fs_sub"])
+    nd = min(len(s["z_d"]) for s in sub_sts)
+    bw_eff = (float(bandpass_hz[1]) - float(bandpass_hz[0])) if bandpass_hz is not None else 0.8 * fs_sub
+    has_clones = any(s["hw_class"] == "kiwi_122m" for s in sub_sts) and any(s["hw_class"] != "kiwi_122m" for s in sub_sts)
+    hw_pad_s = 0.0065 if has_clones else 0.0025
+
+    def _run_estimator(est: str) -> list[dict]:
+        pairs_e: list[dict] = []
+        if est in ("caf", "scot"):
+            tv_d = np.arange(nd, dtype=np.float64) / fs_sub
+            blk_s = min(nd / fs_sub, 1.6 if bw_eff < 2500.0 else 0.8)
+            blk = max(64, min(nd, int(round(blk_s * fs_sub))))
+            step_b = max(1, blk // 2)
+            starts = list(range(0, nd - blk + 1, step_b)) or [0]
+            nfft_b = 1 << int(math.ceil(math.log2(max(128, 2 * blk))))
+            lags_s = (np.arange(nfft_b) - nfft_b // 2) / fs_sub
+            win_b = np.hanning(blk).astype(np.float32)[None, :]
+            df_grid = np.linspace(-2.5, 2.5, 21) if est == "caf" else np.array([0.0])
+            coarse_idx = list(range(0, len(df_grid), 3)) if est == "caf" else [0]
+
+            z0_list = []
+            z_bank = []
+            for s in sub_sts:
+                zd = s["z_d"][:nd]
+                b0 = np.stack([zd[st : st + blk] for st in starts], axis=0) * win_b
+                f0 = np.fft.fft(b0, n=nfft_b, axis=1).astype(np.complex64)
+                z0_list.append(f0)
+                if est == "scot":
+                    z_bank.append([f0])
+                else:
+                    bk = []
+                    for dfv in df_grid:
+                        zds = zd * np.exp((-2j * math.pi * float(dfv)) * tv_d).astype(np.complex64)
+                        bs = np.stack([zds[st : st + blk] for st in starts], axis=0) * win_b
+                        bk.append(np.fft.fft(bs, n=nfft_b, axis=1).astype(np.complex64))
+                    z_bank.append(bk)
+
+            for i in range(len(sub_sts)):
+                zi_c = np.conj(z0_list[i])
+                for j in range(i + 1, len(sub_sts)):
+                    d_ij = float(geodesic_distance_km(sub_sts[i]["lat"], sub_sts[i]["lon"], sub_sts[j]["lat"], sub_sts[j]["lon"]))
+                    if d_ij < 25.0:
+                        continue
+                    t0_diff = float(sub_sts[j]["t0"] - sub_sts[i]["t0"])
+                    max_dt = d_ij / C_KMS * 1.14 + hw_pad_s
+                    c_idx = np.where(np.abs(lags_s + t0_diff) <= max_dt)[0]
+                    bg_m = (np.abs(lags_s + t0_diff) >= max(0.045, max_dt + 0.015)) & (np.abs(lags_s + t0_diff) <= min(0.42 * blk_s, 0.360))
+
+                    def _eval_df(k_df: int) -> np.ndarray:
+                        prod = zi_c * z_bank[j][k_df]
+                        ap = np.abs(prod)
+                        reg = np.float32(0.18 * float(np.percentile(ap, 75)) + 1e-9)
+                        return np.fft.fftshift(np.mean(np.abs(np.fft.ifft(prod / (np.sqrt(ap) + reg), axis=1)), axis=0))
+
+                    best_k = coarse_idx[0]
+                    best_cc = _eval_df(best_k)
+                    best_v = float(np.max(best_cc[c_idx])) if len(c_idx) else -1.0
+                    for kc in coarse_idx[1:]:
+                        cc = _eval_df(kc)
+                        pv = float(np.max(cc[c_idx])) if len(c_idx) else -1.0
+                        if pv > best_v:
+                            best_v, best_k, best_cc = pv, kc, cc
+                    if est == "caf":
+                        for kf in range(max(0, best_k - 2), min(len(df_grid), best_k + 3)):
+                            if kf != best_k:
+                                cc = _eval_df(kf)
+                                pv = float(np.max(cc[c_idx])) if len(c_idx) else -1.0
+                                if pv > best_v:
+                                    best_v, best_k, best_cc = pv, kf, cc
+
+                    hit = _off_causal_z_score(best_cc, c_idx, bg_m, fs_sub)
+                    if hit is not None and hit[1] >= float(min_z):
+                        pk, z_sc, dlt = hit
+                        dt_ij = float(lags_s[pk]) + dlt / fs_sub + t0_diff
+                        pairs_e.append({"i": i, "j": j, "dt_s": dt_ij, "z_sigma": round(z_sc, 2), "df_hz": round(float(df_grid[best_k]), 3), "baseline_km": round(d_ij, 1)})
+            return pairs_e
+
+        # 1D real-valued feature cross-correlation ('fm' instantaneous frequency discriminator or 'hbt' intensity envelope)
+        feats: list[np.ndarray] = []
+        for s in sub_sts:
+            zd = s["z_d"][:nd]
+            if est == "fm":
+                fv = np.angle(zd[1:] * np.conj(zd[:-1])).astype(np.float64)
+            else:
+                fv = np.abs(zd).astype(np.float64) ** 2
+                if env_lp_hz > 0.0 and env_lp_hz < 0.45 * fs_sub:
+                    fg_e = np.fft.rfftfreq(len(fv), 1.0 / fs_sub)
+                    fv = np.fft.irfft(np.where(fg_e <= float(env_lp_hz), np.fft.rfft(fv), 0.0), n=len(fv))
+            fv = (fv - float(np.mean(fv))) / (float(np.std(fv)) + 1e-12)
+            feats.append(fv)
+        nf = len(feats[0])
+        nfft_f = 1 << int(math.ceil(math.log2(2 * nf)))
+        rffts = [np.fft.rfft(f, n=nfft_f) for f in feats]
+        lags_f = (np.arange(nfft_f) - nfft_f // 2) / fs_sub
+        for i in range(len(sub_sts)):
+            for j in range(i + 1, len(sub_sts)):
+                d_ij = float(geodesic_distance_km(sub_sts[i]["lat"], sub_sts[i]["lon"], sub_sts[j]["lat"], sub_sts[j]["lon"]))
+                if d_ij < 25.0:
+                    continue
+                t0_diff = float(sub_sts[j]["t0"] - sub_sts[i]["t0"])
+                max_dt = d_ij / C_KMS * 1.14 + hw_pad_s
+                c_idx = np.where(np.abs(lags_f + t0_diff) <= max_dt)[0]
+                bg_m = (np.abs(lags_f + t0_diff) >= max(0.055, max_dt + 0.020)) & (np.abs(lags_f + t0_diff) <= min(0.42 * (nf / fs_sub), 0.450))
+                cc = np.fft.fftshift(np.fft.irfft(np.conj(rffts[i]) * rffts[j], n=nfft_f)) / float(nf)
+                hit = _off_causal_z_score(cc, c_idx, bg_m, fs_sub)
+                if hit is not None and hit[1] >= float(min_z):
+                    pk, z_sc, dlt = hit
+                    dt_ij = float(lags_f[pk]) + dlt / fs_sub + t0_diff
+                    pairs_e.append({"i": i, "j": j, "dt_s": dt_ij, "z_sigma": round(z_sc, 2), "df_hz": 0.0, "baseline_km": round(d_ij, 1)})
+        return pairs_e
+
+    tol_s = float(closure_tol_ms) * 1.0e-3
+    m_req = method.strip().lower()
+    cands_m = ["caf", "fm", "hbt"] if m_req == "auto" else [m_req]
+    best_bundle = None
+    for mc in cands_m:
+        raw_p = _run_estimator(mc)
+        vet_p, clos_ms, t_pot, drop_s = closure_vet_baselines(len(sub_sts), raw_p, tol_s=tol_s)
+        sc_m = (len(vet_p), -clos_ms, len(raw_p))
+        if best_bundle is None or sc_m > best_bundle[0]:
+            best_bundle = (sc_m, mc, raw_p, vet_p, clos_ms, t_pot, drop_s)
+
+    _, win_m, raw_win, vet_win, clos_win, t_pot_win, drop_win = best_bundle
+    return {
+        "mode": "COHORT_BASELINE_CORRELATOR",
+        "method_used": win_m,
+        "bandpass_hz": (list(bandpass_hz) if bandpass_hz is not None else None),
+        "subband_fs_hz": round(fs_sub, 2),
+        "stations_passing_snr": len(sub_sts),
+        "dropped_rogue_stations": drop_win,
+        "raw_baselines": len(raw_win),
+        "vetted_baselines": len(vet_win),
+        "closure_rms_ms": (round(clos_win, 4) if vet_win else None),
+        "stations": [
+            {"index": k, "host": s["host"], "lat": s["lat"], "lon": s["lon"], "hw_class": s["hw_class"], "snr_db": round(s["snr_db"], 2), "potential_ms": round(float(t_pot_win[k]) * 1000.0, 4)}
+            for k, s in enumerate(sub_sts)
+        ],
+        "baselines": vet_win,
+    }
+
+
+def solve_correlate(args: argparse.Namespace) -> dict:
+    """CLI entrypoint for sub-band baseline correlation and 2-core triangle cycle-closure vetting."""
+    recs, f_hz = load_cohort_records(args, default_rate_hz=float(getattr(args, "rate_hz", 48_000)))
+    bp = tuple(float(x) for x in args.bandpass_hz) if getattr(args, "bandpass_hz", None) else None
+    nt = tuple(float(x) for x in args.notch_hz) if getattr(args, "notch_hz", None) else None
+    res = correlate_cohort(
+        recs,
+        bandpass_hz=bp,  # type: ignore[arg-type]
+        notch_hz=nt,      # type: ignore[arg-type]
+        method=str(getattr(args, "method", "auto")),
+        min_snr_db=float(getattr(args, "min_snr_db", 5.5)),
+        min_z=float(getattr(args, "min_z", 5.0)),
+        env_lp_hz=float(getattr(args, "env_lp_hz", 0.0)),
+        closure_tol_ms=float(getattr(args, "closure_tol_ms", 0.85)),
+    )
+    res["center_freq_hz"] = f_hz
+    if getattr(args, "out", None):
+        out_p = pathlib.Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        res["saved"] = str(out_p)
+    return res
+
+
+def invert_tdoa_wavefront(
+    corr_obj: dict,
+    f_center_hz: float = 14_000_000.0,
+    propagation: str = "auto",
+) -> dict:
+    """Invert cycle-closure-vetted baselines under spherical skywave, waveguide/groundwave, or 3D/plane-wave propagation."""
+    sts = corr_obj.get("stations") or []
+    bls = corr_obj.get("baselines") or []
+    if len(sts) < 3 or len(bls) < 3:
+        raise SystemExit(f"Wavefront inversion requires at least 3 vetted baselines (got {len(bls)})")
+
+    st_lats = np.array([float(s["lat"]) for s in sts], dtype=np.float64)
+    st_lons = np.array([float(s["lon"]) for s in sts], dtype=np.float64)
+    is_clone = np.array([1.0 if s.get("hw_class") == "kiwi_122m" else 0.0 for s in sts], dtype=np.float64)
+    fit_clone_bias = bool(0 < int(np.sum(is_clone)) < len(sts)) and len(bls) >= 6
+    prop_m = propagation.strip().lower()
+    if prop_m == "auto":
+        if 0.0 < f_center_hz <= 90_000.0:
+            prop_m = "waveguide"
+        elif 90_000.0 < f_center_hz <= 32_000_000.0:
+            prop_m = "skywave"
+        else:
+            prop_m = "space"
+
+    i_idx = np.array([int(b["i"]) for b in bls], dtype=np.int32)
+    j_idx = np.array([int(b["j"]) for b in bls], dtype=np.int32)
+    dt_obs = np.array([float(b["dt_s"]) for b in bls], dtype=np.float64)
+    w_bl = np.array([min(4.5, math.sqrt(max(1.0, float(b["z_sigma"]) / 5.0))) for b in bls], dtype=np.float64)
+    clone_diff = is_clone[j_idx] - is_clone[i_idx]
+
+    if prop_m in ("skywave", "groundwave", "waveguide"):
+        v_eff = (0.9922 * C_KMS) if prop_m == "waveguide" else ((0.9985 * C_KMS) if prop_m == "groundwave" else C_KMS)
+        h_cands = (0.0,) if prop_m in ("groundwave", "waveguide") else (0.0, 105.0, 230.0, 310.0)
+        g_la = np.linspace(-72.0, 75.0, 148)
+        g_lo = np.linspace(-180.0, 178.75, 288)
+        gla_f, glo_f = np.repeat(g_la, len(g_lo)), np.tile(g_lo, len(g_la))
+        d_mat = geodesic_distance_km(st_lats[:, None], st_lons[:, None], gla_f[None, :], glo_f[None, :])
+
+        seeds_top: list[tuple[float, float, float, float]] = []
+        for h_c in h_cands:
+            p_mat = skywave_slant_path_km(d_mat, h_c) if h_c > 0.0 else d_mat
+            pred_dt = (p_mat[j_idx] - p_mat[i_idx]) / v_eff
+            r_g = (pred_dt - dt_obs[:, None]) / 0.00030
+            cost_g = np.sum(w_bl[:, None] * (np.sqrt(1.0 + r_g * r_g) - 1.0), axis=0)
+            ib = int(np.argmin(cost_g))
+            seeds_top.append((float(cost_g[ib]), float(gla_f[ib]), float(glo_f[ib]), h_c))
+        seeds_top.sort(key=lambda x: x[0])
+
+        h_hi = 1.0 if prop_m in ("groundwave", "waveguide") else 380.0
+        sig_s = 0.00022
+
+        def _sw_res(x: np.ndarray) -> np.ndarray:
+            la_x, lo_x = float(x[0]), float(x[1])
+            h_x = 0.0 if prop_m in ("groundwave", "waveguide") else float(x[2])
+            b_cl = float(x[3]) if fit_clone_bias else 0.0
+            d_k = geodesic_distance_km(la_x, lo_x, st_lats, st_lons)
+            p_k = skywave_slant_path_km(d_k, h_x) if h_x > 0.0 else d_k
+            pred = (p_k[j_idx] - p_k[i_idx]) / v_eff + b_cl * clone_diff
+            return w_bl * (pred - dt_obs) / sig_s
+
+        best_sol = None
+        for _, la_s, lo_s, h_s in seeds_top[:3]:
+            x0 = np.array([la_s, lo_s, (0.0 if h_hi <= 1.0 else max(90.0, h_s)), 0.0] if fit_clone_bias else [la_s, lo_s, (0.0 if h_hi <= 1.0 else max(90.0, h_s))])
+            lo_b = [-82.0, -360.0, 0.0, -0.008] if fit_clone_bias else [-82.0, -360.0, 0.0]
+            hi_b = [82.0, 360.0, h_hi, +0.008] if fit_clone_bias else [82.0, 360.0, h_hi]
+            s_hub = solve_nls(_sw_res, x0, lo_b, hi_b, soft_scale=1.2, max_nfev=180)
+            c_hub = float(np.sum(np.sqrt(1.0 + (s_hub.fun / 1.2) ** 2) - 1.0))
+            if best_sol is None or c_hub < best_sol[0]:
+                best_sol = (c_hub, s_hub)
+
+        _, win_s = best_sol
+        la_f = float(win_s.x[0])
+        lo_f = ((float(win_s.x[1]) + 180.0) % 360.0) - 180.0
+        h_f = 0.0 if prop_m in ("groundwave", "waveguide") else float(win_s.x[2])
+        b_cl_f = float(win_s.x[3]) if fit_clone_bias else 0.0
+
+        d_fin = geodesic_distance_km(la_f, lo_f, st_lats, st_lons)
+        p_fin = skywave_slant_path_km(d_fin, h_f) if h_f > 0.0 else d_fin
+        raw_err_s = ((p_fin[j_idx] - p_fin[i_idx]) / v_eff + b_cl_f * clone_diff) - dt_obs
+        med_abs_ms = float(np.median(np.abs(raw_err_s))) * 1000.0
+        inl_m = np.abs(raw_err_s) <= max(0.00060, 2.5 * float(np.median(np.abs(raw_err_s))))
+
+        # Fisher covariance 1-sigma uncertainty ellipse in local (East, North) km
+        j_ll = win_s.jac[:, :2].copy()
+        if np.any(inl_m) and int(np.sum(inl_m)) >= 3:
+            j_ll = j_ll[inl_m]
+            s2_emp = max(0.25, float(np.mean((win_s.fun[inl_m]) ** 2)))
+        else:
+            s2_emp = max(0.25, float(np.mean(win_s.fun ** 2)))
+        cov_deg = s2_emp * np.linalg.pinv(j_ll.T @ j_ll, rcond=1e-9)
+        scale_lat_km = 111.132
+        scale_lon_km = max(10.0, 111.320 * abs(math.cos(math.radians(la_f))))
+        m_sc = np.diag([scale_lat_km, scale_lon_km])
+        cov_ne_km2 = m_sc @ cov_deg @ m_sc
+        eig_v, eig_vec = np.linalg.eigh(cov_ne_km2)
+        maj_km = min(2500.0, math.sqrt(max(0.01, float(eig_v[1]))))
+        min_km = min(2500.0, math.sqrt(max(0.01, float(eig_v[0]))))
+        az_ell = (math.degrees(math.atan2(float(eig_vec[1, 1]), float(eig_vec[0, 1]))) + 360.0) % 180.0
+
+        used_st = sorted(set(int(x) for x in i_idx) | set(int(x) for x in j_idx))
+        azs_rx = sorted(float(great_circle_azimuth_deg(la_f, lo_f, st_lats[k], st_lons[k])) for k in used_st)
+        gaps = [azs_rx[k + 1] - azs_rx[k] for k in range(len(azs_rx) - 1)] + ([360.0 - azs_rx[-1] + azs_rx[0]] if azs_rx else [360.0])
+        az_span_deg = 360.0 - max(gaps)
+
+        reg_name = "VLF_WAVEGUIDE_EMITTER" if prop_m == "waveguide" else ("SKYWAVE_TERRESTRIAL_EMITTER" if h_f >= 45.0 else "SURFACE_TERRESTRIAL_EMITTER")
+        return {
+            "mode": "COHERENT_WAVEFRONT_GEOLOCATOR",
+            "propagation_model": prop_m,
+            "wavefront_regime": reg_name,
+            "method_used": corr_obj.get("method_used"),
+            "bandpass_hz": corr_obj.get("bandpass_hz"),
+            "stations_used": len(used_st),
+            "vetted_baselines": len(bls),
+            "inlier_baselines": int(np.sum(inl_m)),
+            "closure_rms_ms": corr_obj.get("closure_rms_ms"),
+            "origin_lat_deg": round(la_f, 4),
+            "origin_lon_deg": round(lo_f, 4),
+            "ionosphere_virtual_height_km": round(h_f, 1),
+            "clone_delay_bias_ms": (round(b_cl_f * 1000.0, 3) if fit_clone_bias else 0.0),
+            "median_abs_residual_ms": round(med_abs_ms, 3),
+            "azimuth_span_deg": round(az_span_deg, 1),
+            "uncertainty_ellipse_1sigma_km": {
+                "semi_major_km": round(maj_km, 1),
+                "semi_minor_km": round(min_km, 1),
+                "azimuth_deg": round(az_ell, 1),
+            },
+        }
+
+    # 3D line-of-sight / space / plane-wave ECEF solver
+    r_st = np.array([wgs84_ecef(float(la), float(lo)) for la, lo in zip(st_lats, st_lons)], dtype=np.float64)
+    b_vecs = r_st[j_idx] - r_st[i_idx]
+    s_lst = np.linalg.lstsq(-b_vecs / C_MPS, dt_obs, rcond=None)[0]
+    s_init = s_lst / max(1e-9, float(np.linalg.norm(s_lst)))
+    dec_0, lon_0_s = math.asin(float(np.clip(s_init[2], -1.0, 1.0))), math.atan2(float(s_init[1]), float(s_init[0]))
+    sol_pw = solve_nls(lambda ang: (-(b_vecs @ unit_sphere_vec(math.degrees(float(ang[0])), math.degrees(float(ang[1])))) / C_MPS) - dt_obs, np.array([dec_0, lon_0_s]), [-0.5 * math.pi, -2.0 * math.pi], [0.5 * math.pi, 2.0 * math.pi])
+    rms_pw_us = float(np.sqrt(np.mean(sol_pw.fun ** 2))) * 1e6
+    lats_g, lons_g = np.linspace(-78.0, 78.0, 53), np.linspace(-180.0, 177.0, 120)
+    dists_k = np.linalg.norm(r_st[:, None, :] - wgs84_surface_grid_ecef(lats_g, lons_g)[None, :, :], axis=2)
+    ss_surf = np.sum((((dists_k[j_idx] - dists_k[i_idx]) / C_MPS) - dt_obs[:, None]) ** 2, axis=0)
+    bg_i = int(np.argmin(ss_surf))
+    la_0, lo_0 = float(lats_g[bg_i // len(lons_g)]), float(lons_g[bg_i % len(lons_g)])
+    sol_s = solve_nls(lambda x: ((np.linalg.norm(r_st - wgs84_ecef(float(x[0]), float(x[1]), 0.0)[None, :], axis=1)[j_idx] - np.linalg.norm(r_st - wgs84_ecef(float(x[0]), float(x[1]), 0.0)[None, :], axis=1)[i_idx]) / C_MPS) - dt_obs, np.array([la_0, lo_0]), [-85.0, -360.0], [85.0, 360.0])
+    rms_s_us = float(np.sqrt(np.mean(sol_s.fun ** 2))) * 1e6
+    return {
+        "mode": "COHERENT_WAVEFRONT_GEOLOCATOR",
+        "propagation_model": "space",
+        "wavefront_regime": ("EXTRASOLAR_PLANE_WAVE" if rms_pw_us < 0.85 * rms_s_us else "TERRESTRIAL_EMITTER"),
+        "origin_lat_deg": round(float(sol_s.x[0]), 4),
+        "origin_lon_deg": round(((float(sol_s.x[1]) + 180.0) % 360.0) - 180.0, 4),
+        "curved_wave_rms_us": round(rms_s_us, 2),
+        "plane_wave_rms_us": round(rms_pw_us, 2),
+    }
+
+
 def solve_array(args: argparse.Namespace) -> dict:
-    """Unified multi-station engine: HBT wavefront-parallax interferometry, 6-DOF FDOA, or zero-anchor Radio SLAM (--nodes)."""
+    """Unified multi-station engine: coherent/skywave TDOA, HBT parallax, 6-DOF FDOA, or zero-anchor Radio SLAM (--nodes)."""
     if getattr(args, "nodes", None):
         return solve_zero_anchor_slam(args)
 
+    if getattr(args, "delays", None):
+        corr_in = json.loads(pathlib.Path(args.delays).read_text(encoding="utf-8-sig"))
+        f_in = float(args.freq_mhz) * 1.0e6 if getattr(args, "freq_mhz", None) else float(corr_in.get("center_freq_hz", 14_074_000.0))
+        return invert_tdoa_wavefront(corr_in, f_center_hz=f_in, propagation=str(getattr(args, "propagation", "auto")))
+
     f_def_hz = (float(args.freq_mhz) * 1.0e6) if getattr(args, "freq_mhz", None) else 14_074_000.0
-    spec_list = resolve_station_specs(args, default_freq_hz=f_def_hz, default_seconds=8.0)
-    if getattr(args, "satnogs_obs", None):
-        meta = fetch_satnogs_observations([int(x) for x in args.satnogs_obs])
-        if not spec_list:
-            return {"satnogs_observations": meta}
+    if getattr(args, "satnogs_obs", None) and not (getattr(args, "cohort", None) or getattr(args, "stations", None) or getattr(args, "stations_file", None) or getattr(args, "auto_global", False)):
+        return {"satnogs_observations": fetch_satnogs_observations([int(x) for x in args.satnogs_obs])}
 
     def_fs = float(getattr(args, "rate_hz", 48_000))
-    stations = load_station_cohort(spec_list, lambda s: _load_uncontrolled_station(s, default_rate_hz=def_fs), max_parallel=int(getattr(args, "max_parallel", 28)))
+    stations, f_eff_hz = load_cohort_records(args, default_freq_hz=f_def_hz, default_rate_hz=def_fs)
     if len(stations) < 3:
         raise SystemExit("array requires at least 3 stations for wavefront parallax or 6-DOF state inversion (or 4 --nodes for SLAM)")
 
-    if all("iq" in st for st in stations):
-        deskew_unlocked_streams(stations)
-        for st in stations:
-            st["rate_hz"] = float(st["fs"])
+    prop_arg = str(getattr(args, "propagation", "auto"))
+    bp_arg = tuple(float(x) for x in args.bandpass_hz) if getattr(args, "bandpass_hz", None) else None
+    nt_arg = tuple(float(x) for x in args.notch_hz) if getattr(args, "notch_hz", None) else None
+    meth_arg = str(getattr(args, "method", "auto"))
+
+    if all("iq" in st for st in stations) and (
+        getattr(args, "all_signals", False)
+        or bp_arg is not None
+        or getattr(args, "cohort", None) is not None
+        or prop_arg != "auto"
+        or meth_arg != "auto"
+        or (0.0 < f_eff_hz <= 32_000_000.0)
+    ):
+        if getattr(args, "all_signals", False):
+            insp = inspect_passband(stations, f_center_hz=f_eff_hz, min_snr_db=float(getattr(args, "min_snr_db", 6.0)))
+            solved_sigs = []
+            for sig in insp["signals"]:
+                if not sig["tdoa_viable"]:
+                    continue
+                bp_s = (float(sig["bandpass_hz"][0]), float(sig["bandpass_hz"][1]))
+                c_obj = correlate_cohort(stations, bandpass_hz=bp_s, method=meth_arg, min_snr_db=float(getattr(args, "min_snr_db", 5.5)), min_z=float(getattr(args, "min_z", 5.0)))
+                if int(c_obj["vetted_baselines"]) >= 4:
+                    inv_s = invert_tdoa_wavefront(c_obj, f_center_hz=float(sig["freq_khz"]) * 1000.0, propagation=prop_arg)
+                    solved_sigs.append({**sig, "geolocation": inv_s})
+            return {
+                "mode": "MULTI_SIGNAL_PASSBAND_GEOLOCATOR",
+                "center_freq_hz": f_eff_hz,
+                "signals_detected": insp["signals_detected"],
+                "signals_geolocated": len(solved_sigs),
+                "results": solved_sigs,
+            }
+        c_single = correlate_cohort(
+            stations,
+            bandpass_hz=bp_arg,  # type: ignore[arg-type]
+            notch_hz=nt_arg,     # type: ignore[arg-type]
+            method=meth_arg,
+            min_snr_db=float(getattr(args, "min_snr_db", 5.5)),
+            min_z=float(getattr(args, "min_z", 5.0)),
+            env_lp_hz=float(getattr(args, "env_lp_hz", 0.0)),
+        )
+        return invert_tdoa_wavefront(c_single, f_center_hz=f_eff_hz, propagation=prop_arg)
 
     r_st = np.array([wgs84_ecef(st["lat"], st["lon"]) for st in stations], dtype=np.float64)
 
@@ -4623,8 +5766,7 @@ def solve_sense(args: argparse.Namespace) -> dict:
                     if len(t_fit) >= 4 and float(y_fit[0]) >= 1.5:
                         s_dc = solve_nls(lambda q: q[0] * np.exp(-t_fit / q[1]) - y_fit, np.array([float(y_fit[0]), max(10.0, 0.5 * float(t_fit[-1]))]), [0.1, 1.0], [200.0, 7200.0], max_nfev=60)
                         decay_taus.append(float(s_dc.x[1]))
-            lr, lor = math.radians(sla), math.radians(slo)
-            u_sts.append([math.cos(lr) * math.cos(lor), math.cos(lr) * math.sin(lor), math.sin(lr)])
+            u_sts.append(unit_sphere_vec(sla, slo))
         d10_arr, u_mat = np.array(d10_meas, dtype=np.float64), np.array(u_sts, dtype=np.float64)
 
         decs_g = np.radians(np.linspace(-24.0, 24.0, 37))[:, None]
@@ -4857,9 +5999,7 @@ def solve_sense(args: argparse.Namespace) -> dict:
                     s_rec = solve_nls(lambda q: q[0] * np.exp(-t_tail / q[1]) - tail, np.array([step_pk, 12.0]), [0.2, 0.5], [40.0, 300.0], max_nfev=60)
                     recomb_taus.append(float(s_rec.x[1]))
             path_obs.append((rla, rlo, t_sf))
-            u_tx = np.array([math.cos(math.radians(tla)) * math.cos(math.radians(tlo)), math.cos(math.radians(tla)) * math.sin(math.radians(tlo)), math.sin(math.radians(tla))])
-            u_rx = np.array([math.cos(math.radians(rla)) * math.cos(math.radians(rlo)), math.cos(math.radians(rla)) * math.sin(math.radians(rlo)), math.sin(math.radians(rla))])
-            arc_vecs.append((u_tx, u_rx, hit_ef))
+            arc_vecs.append((unit_sphere_vec(tla, tlo), unit_sphere_vec(rla, rlo), hit_ef))
 
         fl_la, fl_lo, fl_utc, _, _ = triangulate_spherical_wavefront(path_obs, v_kms_fixed=0.992 * C_KMS, lat_bound_deg=80.0, corridor_arcs=arc_vecs)
         return {
@@ -6070,10 +7210,50 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
         deskew_unlocked_streams(recs_dk)
         ok_deskew = abs(float(recs_dk[1]["deskew_hz"]) - df_true_hz) <= 0.08 and abs(float(recs_dk[1]["t0"]) - (1_704_350_000.0 - lag_true_s)) <= 0.003
 
+        # 4) Verify granular inspect + 2D CAF correlate + 2-core cycle closure + 1-hop skywave & clone-delay cohort solver
+        coh_dir = pathlib.Path(td_inv) / "sw_cohort"
+        coh_dir.mkdir(parents=True, exist_ok=True)
+        tx_sw_la, tx_sw_lo, h_sw_true, clone_bias_s = 25.05, 121.52, 225.0, +0.0042
+        rx_sw_ring = [(35.68, 139.69, "kiwi_66m"), (22.32, 114.17, "kiwi_66m"), (37.56, 126.98, "kiwi_122m"), (14.60, 120.98, "kiwi_66m"), (26.21, 127.68, "kiwi_66m"), (1.35, 103.82, "kiwi_122m")]
+        fs_sw = 12_000.0
+        n_sw = int(fs_sw * 6.0)
+        tv_sw = np.arange(n_sw, dtype=np.float64) / fs_sw
+        # Synthesize passband with (a) pure unmodulated CW at -2400 Hz and (b) 25 Hz pulsed wideband burst signal around +1150 Hz
+        bits_sw = rng.choice([-1.0, 1.0], size=300)
+        chip_env = np.repeat(bits_sw, n_sw // len(bits_sw))
+        gate_25hz = (np.sin(2.0 * math.pi * 25.0 * tv_sw) > 0.2).astype(np.float64)
+        mod_base = gate_25hz * np.convolve(chip_env, np.hanning(16) / np.sum(np.hanning(16)), mode="same")
+        mf_sw_nodes = []
+        for k_rx, (rla_s, rlo_s, hwc_s) in enumerate(rx_sw_ring):
+            d_gc_s = geodesic_distance_km(tx_sw_la, tx_sw_lo, rla_s, rlo_s)
+            tau_s = float(skywave_slant_path_km(d_gc_s, h_sw_true)) / C_KMS + (clone_bias_s if hwc_s == "kiwi_122m" else 0.0)
+            mod_del = np.interp(tv_sw - tau_s, tv_sw, mod_base, left=0.0, right=0.0)
+            df_lo_k = (-1.25 + 0.5 * k_rx)
+            iq_k = (
+                6.0 * np.exp(2j * math.pi * (-2400.0 + 0.3 * k_rx) * tv_sw)
+                + 5.5 * mod_del * np.exp(2j * math.pi * (1150.0 + df_lo_k) * tv_sw + 1j * rng.uniform(0, 6.28))
+                + 0.18 * (rng.normal(size=n_sw) + 1j * rng.normal(size=n_sw))
+            )
+            f_cf = coh_dir / f"rx_{k_rx:04d}.cf32"
+            iq_k.astype(np.complex64).tofile(f_cf)
+            mf_sw_nodes.append({"index": k_rx, "host": f"rx{k_rx}", "port": 8073, "hw_class": hwc_s, "lat": rla_s, "lon": rlo_s, "fs_hz": fs_sw, "t0_utc": 1_704_360_000.0, "gps_locked": True, "file": f_cf.name})
+        (coh_dir / "manifest.json").write_text(json.dumps({"freq_hz": 11_175_000.0, "stations": mf_sw_nodes}), encoding="utf-8")
+        res_insp = solve_inspect(argparse.Namespace(input_source=str(coh_dir), cohort=None, rate_hz=12000, min_snr_db=6.0, merge_gap_hz=200.0))
+        cw_sigs = [s for s in res_insp["signals"] if abs(float(s["offset_hz"]) - (-2400.0)) <= 120.0]
+        mod_sigs = [s for s in res_insp["signals"] if abs(float(s["offset_hz"]) - 1150.0) <= 250.0]
+        ok_inspect = bool(cw_sigs and cw_sigs[0]["tdoa_viable"] is False and mod_sigs and mod_sigs[0]["tdoa_viable"] is True and mod_sigs[0]["cyclic_rate_hz"] is not None and abs(float(mod_sigs[0]["cyclic_rate_hz"]) - 25.0) <= 0.5)
+        res_all_sw = solve_array(argparse.Namespace(cohort=str(coh_dir), all_signals=True, bandpass_hz=None, notch_hz=None, delays=None, nodes=None, satnogs_obs=None, freq_mhz=None, rate_hz=12000, propagation="auto", method="caf", min_snr_db=6.0, min_z=5.0, genuine_kiwi=False))
+        geo_sw = res_all_sw["results"][0]["geolocation"] if res_all_sw.get("results") else {}
+        ok_gran_sw = bool(
+            res_all_sw["signals_geolocated"] == 1
+            and geodesic_distance_km(float(geo_sw.get("origin_lat_deg", 0.0)), float(geo_sw.get("origin_lon_deg", 0.0)), tx_sw_la, tx_sw_lo) <= 45.0
+            and abs(float(geo_sw.get("clone_delay_bias_ms", 0.0)) - 4.2) <= 0.6
+        )
+
     all_ok = (
         all_ok and ok_clock and ok_ori_sat and ok_ori_sw and ok_arr_pw and ok_arr_tr and ok_arr_fd
         and ok_sense_oc and ok_sense_sh and ok_sense_fl and ok_audit and ok_tectonic and ok_sprites
-        and ok_grid and ok_cosmo and ok_slam and ok_deskew
+        and ok_grid and ok_cosmo and ok_slam and ok_deskew and ok_inspect and ok_gran_sw
     )
 
     out = {
@@ -6102,6 +7282,8 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             "zero_anchor_parasitic_slam_ok": bool(ok_slam),
             "slam_mean_baseline_err_km": round(mean_bl_err_km, 2),
             "parasitic_crystal_deskew_ok": bool(ok_deskew),
+            "passband_inspect_crlb_and_cyclic_ok": bool(ok_inspect),
+            "skywave_2dcaf_closure_and_clone_cal_ok": bool(ok_gran_sw),
         },
         "sense_and_cosmography_recovery": {
             "bragg_ocean_current_ok": bool(ok_sense_oc),
@@ -6124,15 +7306,26 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
 # CLI Entrypoint (with optional generic BLINDFIX_SSH_HOST forwarding)
 # ---------------------------------------------------------------------------
 
+def _add_discovery_filter_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--gps-only", action="store_true", help="Restrict to hardware GPSDO-disciplined receivers")
+    parser.add_argument("--genuine-kiwi", action="store_true", help="Exclude 122.88 MHz Web-888/RaspSDR clones with distinct DDC group delay")
+    parser.add_argument("--bbox", default=None, help="Geographic bounding box 'lat_min,lat_max,lon_min,lon_max'")
+    parser.add_argument("--near", default=None, help="Geodesic cap 'lat,lon,radius_km'")
+    parser.add_argument("--target", default=None, help="Azimuthal 12-sector GDOP stratification center 'lat,lon'")
+
+
 def _add_cohort_args(parser: argparse.ArgumentParser, default_sec: float = 8.0) -> None:
+    parser.add_argument("--cohort", default=None, help="Harvested cohort directory or manifest.json preserving GPSDO UTC epochs")
+    parser.add_argument("--window-s", nargs=2, type=float, metavar=("START_S", "END_S"), default=None, help="Optional relative time slice [start_s, end_s] for burst/TDMA isolation")
     parser.add_argument("--stations", nargs="*", default=[], help="Station specs 'lat,lon,path_or_uri' (.wav/.iq/.json, kiwi://, spyserver://, https://)")
-    parser.add_argument("--stations-file", default=None, help="Text file of 'lat,lon,path_or_uri' specs for multi-hundred-station runs")
+    parser.add_argument("--stations-file", default=None, help="Text or JSON file of station specs")
     parser.add_argument("--auto-global", action="store_true", help="Automatically discover and ingest online open KiwiSDR/SpyServer nodes")
-    parser.add_argument("--network", default="all", choices=["all", "kiwi", "spyserver"], help="Public directory pool for --auto-global")
+    parser.add_argument("--network", default="all", choices=["all", "kiwi", "spyserver"], help="Public directory pool for discovery")
     parser.add_argument("--seconds", type=float, default=default_sec, help=f"Capture seconds for live discovery (default: {default_sec})")
-    parser.add_argument("--min-spacing-km", type=float, default=0.0, help="Minimum geodesic spacing in km for --auto-global")
-    parser.add_argument("--max-stations", type=int, default=0, help="Station cap for --auto-global (0 = all reachable online stations)")
+    parser.add_argument("--min-spacing-km", type=float, default=0.0, help="Minimum geodesic spacing in km")
+    parser.add_argument("--max-stations", type=int, default=0, help="Station cap (0 = all reachable online stations)")
     parser.add_argument("--max-parallel", type=int, default=28, help="Concurrent capture threads (default: 28)")
+    _add_discovery_filter_args(parser)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -6142,6 +7335,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_st = sub.add_parser("selftest", help="Run hardware-free synthetic verification across all navigation, interferometry, SLAM, sensing, and cosmography engines.")
     p_st.set_defaults(func=solve_selftest)
+
+    p_ds = sub.add_parser("discover", help="Discover, filter, and GDOP-stratify online global KiwiSDR and SpyServer receivers.")
+    p_ds.add_argument("--freq-khz", type=float, default=14074.0, help="Target center frequency in kHz")
+    p_ds.add_argument("--freq-mhz", type=float, default=None, help="Alternative target center frequency in MHz")
+    p_ds.add_argument("--seconds", type=float, default=14.0, help="Nominal URI capture duration in seconds")
+    p_ds.add_argument("--network", default="all", choices=["all", "kiwi", "spyserver"])
+    p_ds.add_argument("--max-stations", type=int, default=32, help="Station cap with geodesic/azimuthal stratification (0 = all)")
+    p_ds.add_argument("--min-spacing-km", type=float, default=35.0, help="Minimum inter-station spacing in km (default: 35)")
+    p_ds.add_argument("--out", default=None, help="Optional output file (.json full metadata or .txt station specs)")
+    _add_discovery_filter_args(p_ds)
+    p_ds.set_defaults(func=solve_discover)
 
     p_sv = sub.add_parser("survey", help="Capture local SDR sky survey (--out), single LEO Doppler arc (--leo-only), or multi-hour campaign (--out-dir --hours).")
     p_sv.add_argument("--out", default=None, help="Output JSON file for single sky snapshot or --leo-only pass")
@@ -6164,17 +7368,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_sv.add_argument("--natural-only", action="store_true", help="Skip 1,090 MHz secondary radar scan")
     p_sv.set_defaults(func=run_survey)
 
-    p_hv = sub.add_parser("harvest", help="Harvest the maximum global pool of online KiwiSDR + SpyServer IQ streams with GPSDO sync and crystal deskewing.")
+    p_hv = sub.add_parser("harvest", help="Harvest synchronized multi-station KiwiSDR + SpyServer IQ cohorts with Kaiser-sinc UTC alignment.")
     p_hv.add_argument("--out-dir", required=True, help="Output directory for synchronized .cf32 streams, stations.txt, and manifest.json")
     p_hv.add_argument("--freq-khz", type=float, default=20.0, help="Center frequency in kHz (for LF/HF KiwiSDR + SpyServer)")
     p_hv.add_argument("--freq-mhz", type=float, default=None, help="Alternative center frequency in MHz (overrides --freq-khz when set)")
-    p_hv.add_argument("--seconds", type=float, default=8.0, help="Capture seconds per wave")
+    p_hv.add_argument("--stations", nargs="*", default=[], help="Optional explicit station specs to harvest")
+    p_hv.add_argument("--stations-file", default=None, help="Optional file of station specs from 'discover'")
+    p_hv.add_argument("--seconds", type=float, default=14.0, help="Capture seconds per wave (default: 14.0)")
     p_hv.add_argument("--network", default="all", choices=["all", "kiwi", "spyserver"], help="Public directory pool to harvest")
     p_hv.add_argument("--max-stations", type=int, default=0, help="Station cap (0 = every reachable open receiver worldwide)")
     p_hv.add_argument("--min-spacing-km", type=float, default=0.0, help="Optional minimum geodesic spacing in km")
-    p_hv.add_argument("--gps-only", action="store_true", help="Restrict to hardware GPSDO-disciplined receivers only")
     p_hv.add_argument("--max-parallel", type=int, default=28, help="Concurrent sockets per wave (default: 28)")
+    _add_discovery_filter_args(p_hv)
     p_hv.set_defaults(func=run_harvest)
+
+    p_in = sub.add_parser("inspect", help="Segment passband emissions and compute Gabor TDOA CRLB, Spectral Kurtosis, and cyclostationary rates.")
+    p_in.add_argument("input_source", nargs="?", default=None, help="Cohort directory, manifest.json, IQ/WAV file, or live URI")
+    _add_cohort_args(p_in, default_sec=10.0)
+    p_in.add_argument("--freq-mhz", type=float, default=None, help="Center frequency in MHz (for headerless IQ files)")
+    p_in.add_argument("--freq-khz", type=float, default=None, help="Center frequency in kHz")
+    p_in.add_argument("--rate-hz", type=int, default=48_000, help="Default sample rate in Hz for headerless IQ files")
+    p_in.add_argument("--min-snr-db", type=float, default=6.0, help="Minimum excess SNR in dB per station (default: 6.0)")
+    p_in.add_argument("--merge-gap-hz", type=float, default=200.0, help="Sub-band merge gap in Hz for tone combs/FSK pairs (default: 200)")
+    p_in.set_defaults(func=solve_inspect)
+
+    p_cr = sub.add_parser("correlate", help="Extract sub-band delays & LO offsets via 2D CAF/SCOT/FM/HBT and vet baselines by 2-core triangle closure.")
+    _add_cohort_args(p_cr, default_sec=12.0)
+    p_cr.add_argument("--freq-mhz", type=float, default=None)
+    p_cr.add_argument("--freq-khz", type=float, default=None)
+    p_cr.add_argument("--rate-hz", type=int, default=48_000)
+    p_cr.add_argument("--bandpass-hz", nargs=2, type=float, metavar=("LO_HZ", "HI_HZ"), default=None, help="Baseband filter bounds [lo_hz, hi_hz]")
+    p_cr.add_argument("--notch-hz", nargs=2, type=float, metavar=("LO_HZ", "HI_HZ"), default=None, help="Optional carrier notch [lo_hz, hi_hz]")
+    p_cr.add_argument("--method", default="auto", choices=["auto", "caf", "scot", "fm", "hbt"], help="Canonical correlation estimator")
+    p_cr.add_argument("--min-snr-db", type=float, default=5.5)
+    p_cr.add_argument("--min-z", type=float, default=5.0)
+    p_cr.add_argument("--env-lp-hz", type=float, default=0.0, help="Optional envelope low-pass cutoff in Hz for --method hbt")
+    p_cr.add_argument("--closure-tol-ms", type=float, default=0.85, help="Huber cycle-closure scale in ms (default: 0.85)")
+    p_cr.add_argument("--out", default=None, help="Optional output JSON file of vetted baselines for 'array --delays'")
+    p_cr.set_defaults(func=solve_correlate)
 
     p_lc = sub.add_parser("locate", help="Solve whole-Earth cold-start, blackout UTC clock (--lat --lon), spoof audit (--claimed-lat --claimed-lon), --tle fix, or --ephem.")
     p_lc.add_argument("--survey-json", default=None, help="Sky survey JSON file")
@@ -6202,10 +7433,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_or.add_argument("--no-pilot", action="store_true")
     p_or.set_defaults(func=solve_origin)
 
-    p_ar = sub.add_parser("array", help="Run multi-station HBT parallax interferometry, 6-DOF FDOA maneuver tracking, or zero-anchor Radio SLAM (--nodes).")
-    _add_cohort_args(p_ar, default_sec=8.0)
+    p_ar = sub.add_parser("array", help="Invert multi-station skywave/waveguide/3D wavefronts, HBT parallax, 6-DOF FDOA, or Radio SLAM (--nodes).")
+    _add_cohort_args(p_ar, default_sec=12.0)
+    p_ar.add_argument("--delays", default=None, help="Pre-vetted baseline JSON produced by 'correlate --out'")
+    p_ar.add_argument("--bandpass-hz", nargs=2, type=float, metavar=("LO_HZ", "HI_HZ"), default=None, help="Baseband sub-band filter [lo_hz, hi_hz]")
+    p_ar.add_argument("--notch-hz", nargs=2, type=float, metavar=("LO_HZ", "HI_HZ"), default=None, help="Optional carrier notch [lo_hz, hi_hz]")
+    p_ar.add_argument("--all-signals", action="store_true", help="Automatically segment and geolocate every TDOA-viable signal in the passband")
+    p_ar.add_argument("--method", default="auto", choices=["auto", "caf", "scot", "fm", "hbt"], help="Correlation estimator when inverting IQ")
+    p_ar.add_argument("--propagation", default="auto", choices=["auto", "skywave", "groundwave", "waveguide", "los", "space"], help="Wavefront propagation physics")
+    p_ar.add_argument("--min-snr-db", type=float, default=5.5)
+    p_ar.add_argument("--min-z", type=float, default=5.0)
+    p_ar.add_argument("--env-lp-hz", type=float, default=0.0)
     p_ar.add_argument("--satnogs-obs", nargs="*", type=int, default=None, help="Optional public SatNOGS observation IDs to inspect")
     p_ar.add_argument("--freq-mhz", type=float, default=None, help="Nominal carrier frequency in MHz")
+    p_ar.add_argument("--freq-khz", type=float, default=None, help="Nominal carrier frequency in kHz")
     p_ar.add_argument("--rate-hz", type=int, default=48_000, help="Default sample rate for raw headerless IQ files")
     p_ar.add_argument("--nodes", nargs="*", default=None, help="4+ anonymous zero-coordinate receiver JSON files for sky-seeded Radio SLAM")
     p_ar.add_argument("--anchor-node", type=int, default=None, help="Optional reference node index for --nodes SLAM")
@@ -6260,6 +7501,8 @@ def main() -> None:
     argv = list(sys.argv[1:])
     if argv and argv[0] == "coldstart-campaign":
         argv[0] = "survey"
+    elif argv and argv[0] == "capture":
+        argv[0] = "harvest"
     ap = build_parser()
     args = ap.parse_args(argv)
     res = args.func(args)
