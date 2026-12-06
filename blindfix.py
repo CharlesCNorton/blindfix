@@ -14,6 +14,9 @@ Commands:
     python blindfix.py coldstart-campaign --out-dir campaign_dir --hours 24 [--no-satellites]
     python blindfix.py blind-clock --survey-json survey.json --lat <deg> --lon <deg>
     python blindfix.py blind-origin capture_or_iq --lat <deg> --lon <deg> [--no-pilot]
+    python blindfix.py blind-array --stations lat,lon,file_or_uri ... [--freq-mhz <MHz>]
+    python blindfix.py blind-audit --survey-json survey.json --claimed-lat <deg> --claimed-lon <deg>
+    python blindfix.py blind-sense [--iq-file ocean.wav --freq-mhz 14.0 | --shock-stations lat,lon,f.json ...]
     python blindfix.py hi-pilot [--lat <deg> --lon <deg>] --cycles 12
     python blindfix.py pilot --allow-tx
     python blindfix.py leo-arc --segments 3 --seg-seconds 45 [--allow-tx] --out pass1.json
@@ -33,8 +36,11 @@ embedded geographic, political, electrical-grid, or broadcast-allocation tables.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import datetime
+import gzip
+import hashlib
 import io
 import json
 import math
@@ -42,10 +48,14 @@ import os
 import pathlib
 import shlex
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 import wave
 
 os.environ.setdefault("OMP_NUM_THREADS", "2")
@@ -3536,6 +3546,701 @@ def cmd_blind_origin(args: argparse.Namespace) -> None:
     }, indent=2))
 
 
+def _http_get_bytes(url: str, timeout: float = 20.0) -> bytes:
+    """Fetch public radio observation payloads with generic headers and zero operator identifiers."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+    if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return raw
+
+
+def capture_kiwisdr_iq(host: str, port: int, freq_khz: float, seconds: float) -> tuple[np.ndarray, float, float]:
+    """Stream raw 12 kHz stereo int16 IQ directly from a public KiwiSDR WebSocket endpoint."""
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    ts_tag = int(time.time())
+    path = f"/kiwi/{ts_tag}/SND"
+    with socket.create_connection((host, int(port)), timeout=12.0) as sock:
+        sock.settimeout(10.0)
+        hs = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(hs.encode("ascii"))
+        hdr = b""
+        while b"\r\n\r\n" not in hdr:
+            ch = sock.recv(1024)
+            if not ch:
+                raise RuntimeError(f"KiwiSDR handshake closed by {host}:{port}")
+            hdr += ch
+
+        def _ws_send_text(msg: str) -> None:
+            mb = msg.encode("ascii")
+            mask = os.urandom(4)
+            ln = len(mb)
+            head = bytearray([0x81])
+            if ln < 126:
+                head.append(0x80 | ln)
+            else:
+                head.append(0x80 | 126)
+                head.extend(struct.pack(">H", ln))
+            head.extend(mask)
+            masked = bytes(b ^ mask[i & 3] for i, b in enumerate(mb))
+            sock.sendall(bytes(head) + masked)
+
+        for cmd_s in (
+            "SET auth t=kiwi p=",
+            "SET AR OK in=12000 out=44100",
+            f"SET mod=iq low_cut=-5000 high_cut=5000 freq={freq_khz:.3f}",
+            "SET agc=0 hang=0 thresh=-100 slope=0 decay=1000 manGain=50",
+            "SET compression=0",
+        ):
+            _ws_send_text(cmd_s)
+
+        def _recv_exact(n_bytes: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n_bytes:
+                c = sock.recv(n_bytes - len(buf))
+                if not c:
+                    raise EOFError("KiwiSDR stream ended early")
+                buf.extend(c)
+            return bytes(buf)
+
+        rate_hz = 12_000.0
+        target_samps = int(round(seconds * rate_hz))
+        iq_chunks: list[np.ndarray] = []
+        n_got = 0
+        t_start = time.time()
+        t_deadline = t_start + seconds + 15.0
+        while n_got < target_samps and time.time() < t_deadline:
+            b0, b1 = _recv_exact(2)
+            opcode = b0 & 0x0F
+            plen = b1 & 0x7F
+            if plen == 126:
+                plen = struct.unpack(">H", _recv_exact(2))[0]
+            elif plen == 127:
+                plen = struct.unpack(">Q", _recv_exact(8))[0]
+            if b1 & 0x80:
+                mk = _recv_exact(4)
+                pl = bytes(x ^ mk[i & 3] for i, x in enumerate(_recv_exact(plen)))
+            else:
+                pl = _recv_exact(plen)
+            if opcode == 0x08:
+                break
+            if opcode == 0x02 and pl[:3] == b"SND" and len(pl) > 20:
+                flags = pl[3]
+                off = 20 if (flags & 0x10) else 10
+                pcm = pl[off:]
+                n_pairs = len(pcm) // 4
+                if n_pairs > 0:
+                    s16 = np.frombuffer(pcm[: n_pairs * 4], dtype=">i2").astype(np.float32)
+                    iq_c = s16[0::2] + 1j * s16[1::2]
+                    iq_chunks.append(iq_c)
+                    n_got += len(iq_c)
+            if len(iq_chunks) % 25 == 1:
+                _ws_send_text("SET keepalive")
+    if not iq_chunks:
+        raise RuntimeError(f"No IQ frames received from KiwiSDR {host}:{port}")
+    iq_out = np.concatenate(iq_chunks)[:target_samps]
+    iq_out -= np.mean(iq_out)
+    return iq_out, rate_hz, t_start
+
+
+def capture_spyserver_iq(host: str, port: int, freq_hz: int, seconds: float) -> tuple[np.ndarray, float, float]:
+    """Stream raw Int16 complex IQ from a public Airspy SpyServer TCP node."""
+    with socket.create_connection((host, int(port)), timeout=12.0) as sock:
+        sock.settimeout(10.0)
+
+        def _send_cmd(cmd_id: int, body: bytes) -> None:
+            sock.sendall(struct.pack("<II", cmd_id, len(body)) + body)
+
+        _send_cmd(0, struct.pack("<I", 0x02000600) + b"blindfix")
+        _send_cmd(2, struct.pack("<II", 1, 1))           # SETTING_STREAMING_MODE = STREAM_MODE_IQ_ONLY
+        _send_cmd(2, struct.pack("<II", 102, 2))         # SETTING_IQ_FORMAT = STREAM_FORMAT_INT16
+        _send_cmd(2, struct.pack("<II", 101, int(freq_hz)))
+        _send_cmd(2, struct.pack("<II", 0, 1))           # SETTING_STREAMING_ENABLED = 1
+
+        def _rx_n(nb: int) -> bytes:
+            b = bytearray()
+            while len(b) < nb:
+                c = sock.recv(nb - len(b))
+                if not c:
+                    raise EOFError("SpyServer closed connection")
+                b.extend(c)
+            return bytes(b)
+
+        rate_hz = 600_000.0
+        chunks: list[np.ndarray] = []
+        t0 = time.time()
+        while (time.time() - t0) < seconds:
+            hdr = _rx_n(20)
+            dev_id, msg_type, _, _, body_len = struct.unpack("<5I", hdr)
+            body = _rx_n(body_len)
+            if (msg_type & 0xFFFF) == 0 and body_len >= 48:
+                max_sr = struct.unpack("<I", body[8:12])[0]
+                min_dec = struct.unpack("<I", body[16:20])[0]
+                if max_sr > 0:
+                    rate_hz = float(max_sr >> min_dec)
+            elif (msg_type & 0xFFFF) == 101 and body_len >= 4:
+                s16 = np.frombuffer(body[: (body_len // 4) * 4], dtype="<i2").astype(np.float32)
+                chunks.append(s16[0::2] + 1j * s16[1::2])
+    if not chunks:
+        raise RuntimeError(f"No Int16 IQ blocks received from SpyServer {host}:{port}")
+    iq_all = np.concatenate(chunks)
+    iq_all -= np.mean(iq_all)
+    return iq_all, rate_hz, t0
+
+
+def fetch_satnogs_observations(obs_ids: list[int]) -> list[dict]:
+    """Fetch public SatNOGS ground-station observation metadata and archive URLs."""
+    records = []
+    for oid in obs_ids:
+        raw = _http_get_bytes(f"https://network.satnogs.org/api/observations/{int(oid)}/?format=json")
+        obj = json.loads(raw.decode("utf-8"))
+        records.append({
+            "id": int(oid),
+            "station_lat": float(obj["station_lat"]),
+            "station_lon": float(obj["station_lng"]),
+            "start_iso": obj.get("start"),
+            "end_iso": obj.get("end"),
+            "archive_url": obj.get("payload") or obj.get("waterfall"),
+        })
+    return records
+
+
+def _load_uncontrolled_station(spec: str, default_rate_hz: float = 48_000.0) -> dict:
+    """Parse 'lat,lon,path_or_uri' into normalized station coordinates, IQ/envelope stream, or Doppler track."""
+    parts = spec.split(",", 2)
+    if len(parts) != 3:
+        raise SystemExit(f"Station spec must be 'lat,lon,path_or_uri': {spec}")
+    s_lat, s_lon, src = float(parts[0]), float(parts[1]), parts[2].strip()
+    if src.startswith("kiwi://"):
+        u = urllib.parse.urlparse(src)
+        segs = [x for x in u.path.split("/") if x]
+        f_khz = float(segs[0]) if segs else 14074.0
+        dur_s = float(segs[1]) if len(segs) > 1 else 6.0
+        iq, fs, t0 = capture_kiwisdr_iq(u.hostname or "localhost", u.port or 8073, f_khz, dur_s)
+        return {"lat": s_lat, "lon": s_lon, "iq": iq, "rate_hz": fs, "t0": t0}
+    if src.startswith("spyserver://"):
+        u = urllib.parse.urlparse(src)
+        segs = [x for x in u.path.split("/") if x]
+        f_hz = int(float(segs[0])) if segs else 137_500_000
+        dur_s = float(segs[1]) if len(segs) > 1 else 6.0
+        iq, fs, t0 = capture_spyserver_iq(u.hostname or "localhost", u.port or 5555, f_hz, dur_s)
+        return {"lat": s_lat, "lon": s_lon, "iq": iq, "rate_hz": fs, "t0": t0}
+    if src.startswith("http://") or src.startswith("https://"):
+        raw_b = _http_get_bytes(src)
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tf.write(raw_b)
+            tmp_p = pathlib.Path(tf.name)
+        try:
+            if tmp_p.suffix.lower() == ".wav":
+                with wave.open(str(tmp_p), "rb") as wf:
+                    fs = float(wf.getframerate())
+            else:
+                fs = default_rate_hz
+            iq = load_iq_samples(tmp_p)
+            return {"lat": s_lat, "lon": s_lon, "iq": iq - np.mean(iq), "rate_hz": fs, "t0": time.time()}
+        finally:
+            tmp_p.unlink(missing_ok=True)
+    p = pathlib.Path(src)
+    if p.suffix.lower() == ".json":
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d.get("envelope"), list):
+            return {
+                "lat": s_lat,
+                "lon": s_lon,
+                "env": np.array(d["envelope"], dtype=np.float64),
+                "rate_hz": float(d.get("rate_hz", default_rate_hz)),
+                "t0": float(d.get("t0_utc", 1_704_320_000.0)),
+            }
+        if isinstance(d.get("track"), list):
+            return {
+                "lat": s_lat,
+                "lon": s_lon,
+                "t_track": np.array([float(x["t"]) for x in d["track"]], dtype=np.float64),
+                "f_track": np.array([float(x["f_hz"]) for x in d["track"]], dtype=np.float64),
+                "f_nom": float(d.get("f_nom_hz", round(float(np.median([float(x["f_hz"]) for x in d["track"]])), -2))),
+            }
+        ts_t, fs_t, fn_t, _ = _extract_dominant_track_from_file(str(p), ignore_pilots=True)
+        return {"lat": s_lat, "lon": s_lon, "t_track": ts_t, "f_track": fs_t, "f_nom": fn_t}
+    fs = default_rate_hz
+    if p.suffix.lower() == ".wav":
+        with wave.open(str(p), "rb") as wf:
+            fs = float(wf.getframerate())
+    iq = load_iq_samples(p)
+    t0_f = p.stat().st_mtime - len(iq) / fs
+    return {"lat": s_lat, "lon": s_lon, "iq": iq - np.mean(iq), "rate_hz": fs, "t0": t0_f}
+
+
+def cmd_blind_array(args: argparse.Namespace) -> None:
+    """Aggregate uncontrolled multi-station streams via HBT intensity interferometry (parallax sieve + TDOA)
+    or multi-station differential Doppler (6-DOF state vector + mid-pass thruster maneuver detection).
+    """
+    if getattr(args, "satnogs_obs", None):
+        meta = fetch_satnogs_observations([int(x) for x in args.satnogs_obs])
+        if not args.stations:
+            print(json.dumps({"satnogs_observations": meta}, indent=2))
+            return
+
+    stations = [_load_uncontrolled_station(s, default_rate_hz=float(args.rate_hz)) for s in args.stations]
+    if len(stations) < 3:
+        raise SystemExit("blind-array requires at least 3 uncontrolled stations for wavefront parallax or 6-DOF state inversion")
+
+    r_st = np.array([wgs84_ecef(st["lat"], st["lon"]) for st in stations], dtype=np.float64)  # (K, 3)
+
+    # Branch 1: Multi-station Doppler tracks -> 6-DOF instantaneous state vector + orbital thruster maneuver test
+    if all("t_track" in st for st in stations):
+        t0_c = max(float(st["t_track"][0]) for st in stations)
+        t1_c = min(float(st["t_track"][-1]) for st in stations)
+        t_mid = 0.5 * (t0_c + t1_c)
+        f_nom_a = float(args.freq_mhz) * 1e6 if getattr(args, "freq_mhz", None) else float(stations[0]["f_nom"])
+
+        # Convert station ECEF at each station's timestamps to inertial ECI relative to t_mid
+        st_eci = []
+        for k, st in enumerate(stations):
+            tk = st["t_track"]
+            fk = st["f_track"]
+            tau = tk - t_mid
+            th = OMEGA_EARTH * tau
+            ct, st_a = np.cos(th), np.sin(th)
+            rk0 = r_st[k]
+            rx = rk0[0] * ct - rk0[1] * st_a
+            ry = rk0[0] * st_a + rk0[1] * ct
+            rz = np.full_like(tau, rk0[2])
+            vx = -OMEGA_EARTH * ry
+            vy = OMEGA_EARTH * rx
+            vz = np.zeros_like(tau)
+            st_eci.append((tau, fk, np.stack([rx, ry, rz], axis=1), np.stack([vx, vy, vz], axis=1)))
+
+        lat_mean = float(np.mean([st["lat"] for st in stations]))
+        lon_mean = float(np.mean([st["lon"] for st in stations]))
+        u_up = wgs84_ecef(lat_mean, lon_mean)
+        u_up /= np.linalg.norm(u_up)
+        u_east = np.array([-math.sin(math.radians(lon_mean)), math.cos(math.radians(lon_mean)), 0.0])
+        u_north = np.cross(u_up, u_east)
+
+        def _fdoa_res(x: np.ndarray, with_burn: bool) -> np.ndarray:
+            r0 = x[0:3] * 1000.0
+            v0 = x[3:6] * 1000.0
+            dv_burn = x[6:9] if with_burn else np.zeros(3)  # m/s mid-pass delta-v burn vector
+            rmag = max(float(np.linalg.norm(r0)), WGS84_A + 100e3)
+            z2_r2 = (r0[2] / rmag) ** 2
+            j2_fac = 1.5 * WGS84_J2 * ((WGS84_A / rmag) ** 2)
+            g_grav = -(GM_EARTH / (rmag ** 3)) * np.array([
+                r0[0] * (1.0 + j2_fac * (1.0 - 5.0 * z2_r2)),
+                r0[1] * (1.0 + j2_fac * (1.0 - 5.0 * z2_r2)),
+                r0[2] * (1.0 + j2_fac * (3.0 - 5.0 * z2_r2)),
+            ])
+            rv_dot = float(np.dot(r0, v0))
+            j_grav = -(GM_EARTH / (rmag ** 3)) * (v0 - 3.0 * (rv_dot / (rmag * rmag)) * r0)
+            chunks = []
+            for tau, fk, r_obs, v_obs in st_eci:
+                t_col = tau[:, None]
+                r_sat = r0[None, :] + v0[None, :] * t_col + 0.5 * g_grav[None, :] * (t_col ** 2) + (1.0 / 6.0) * j_grav[None, :] * (t_col ** 3)
+                v_sat = v0[None, :] + g_grav[None, :] * t_col + 0.5 * j_grav[None, :] * (t_col ** 2)
+                if with_burn:
+                    # Smooth 8-second finite-burn ramp centered at t_mid: v_burn(tau) = 0.5*(1 + tanh(tau/4))*dv, r_burn(tau) = integral(v_burn)
+                    w_v = 0.5 * (1.0 + np.tanh(t_col / 4.0))
+                    w_r = 0.5 * (t_col + 4.0 * np.log(np.cosh(np.clip(t_col / 4.0, -20.0, 20.0))) - 4.0 * math.log(1.0))
+                    r_sat = r_sat + w_r * dv_burn[None, :]
+                    v_sat = v_sat + w_v * dv_burn[None, :]
+                dr = r_sat - r_obs
+                dv = v_sat - v_obs
+                rho = np.linalg.norm(dr, axis=1) + 1e-6
+                rdot = np.sum(dr * dv, axis=1) / rho
+                fp = f_nom_a * (1.0 - rdot / C_MPS)
+                d = fp - fk
+                chunks.append(d - np.mean(d))
+            return np.concatenate(chunks)
+
+        best_bal = None
+        for h_s in (550.0, 800.0):
+            r_seed_km = ((WGS84_A + h_s * 1000.0) * u_up) / 1000.0
+            v_mag_kms = math.sqrt(GM_EARTH / (WGS84_A + h_s * 1000.0)) / 1000.0
+            for az_v in (0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi):
+                v_seed_kms = v_mag_kms * (math.cos(az_v) * u_north + math.sin(az_v) * u_east)
+                sol_b = solve_nls(
+                    lambda p: _fdoa_res(p, False),
+                    np.concatenate([r_seed_km, v_seed_kms]),
+                    [-45000.0] * 3 + [-12.0] * 3,
+                    [45000.0] * 3 + [12.0] * 3,
+                    max_nfev=120,
+                )
+                rms_b = float(np.sqrt(np.mean(sol_b.fun ** 2)))
+                if best_bal is None or rms_b < best_bal[0]:
+                    best_bal = (rms_b, sol_b.x)
+
+        rms_bal, x_bal = best_bal
+        sol_th = solve_nls(
+            lambda p: _fdoa_res(p, True),
+            np.concatenate([x_bal, np.zeros(3)]),
+            [-45000.0] * 3 + [-12.0] * 3 + [-250.0] * 3,
+            [45000.0] * 3 + [12.0] * 3 + [250.0] * 3,
+            max_nfev=140,
+        )
+        rms_th = float(np.sqrt(np.mean(sol_th.fun ** 2)))
+        dv_vec = sol_th.x[6:9]
+        dv_mag = float(np.linalg.norm(dv_vec))
+        maneuver = bool((rms_th < 0.60 * rms_bal) and (dv_mag >= 0.4))
+        x_win = sol_th.x if maneuver else x_bal
+        r_fit_m = x_win[0:3] * 1000.0
+        v_fit_kms = x_win[3:6]
+        sub_lon = math.degrees(math.atan2(float(r_fit_m[1]), float(r_fit_m[0])))
+        sub_lat = math.degrees(math.atan2(float(r_fit_m[2]), (1.0 - WGS84_E2) * math.hypot(float(r_fit_m[0]), float(r_fit_m[1]))))
+        alt_km = (float(np.linalg.norm(r_fit_m)) - local_earth_radius_m(sub_lat)) / 1000.0
+
+        print(json.dumps({
+            "mode": "MULTI_STATION_6DOF_FDOA",
+            "stations_used": len(stations),
+            "epoch_mid_utc": round(t_mid, 3),
+            "position_ecef_km": [round(float(v), 3) for v in x_win[0:3]],
+            "velocity_kms": [round(float(v), 4) for v in v_fit_kms],
+            "subsat_lat_deg": round(sub_lat, 3),
+            "subsat_lon_deg": round(sub_lon, 3),
+            "altitude_km": round(alt_km, 2),
+            "speed_kms": round(float(np.linalg.norm(v_fit_kms)), 4),
+            "ballistic_rms_hz": round(rms_bal, 2),
+            "thrust_model_rms_hz": round(rms_th, 2),
+            "maneuver_detected": maneuver,
+            "estimated_delta_v_mps": (round(dv_mag, 3) if maneuver else 0.0),
+        }, indent=2))
+        return
+
+    # Branch 2: Hanbury Brown-Twiss unlocked intensity interferometry (wavefront parallax sieve + TDOA multilateration)
+    fs_common = min(float(st["rate_hz"]) for st in stations)
+    t0_ref = float(stations[0].get("t0", 1_704_320_000.0))
+    envs = []
+    for st in stations:
+        if "env" in st:
+            ev = st["env"].astype(np.float64)
+        else:
+            iq_s = st["iq"]
+            dec = max(1, int(round(float(st["rate_hz"]) / fs_common)))
+            n_d = len(iq_s) // dec
+            ev = (np.abs(iq_s[: n_d * dec]) ** 2).reshape(n_d, dec).mean(axis=1).astype(np.float64)
+        ev = (ev - float(np.mean(ev))) / (float(np.std(ev)) + 1e-12)
+        envs.append(ev)
+    n_min = min(len(e) for e in envs)
+    envs = [e[:n_min] for e in envs]
+    n_fft_c = 1 << int(math.ceil(math.log2(2 * n_min)))
+    f_envs = [np.fft.rfft(e, n=n_fft_c) for e in envs]
+
+    max_base_m = max(float(np.linalg.norm(r_st[i] - r_st[j])) for i in range(len(stations)) for j in range(i + 1, len(stations)))
+    max_lag_samp = min(n_min // 2 - 2, int(math.ceil((max_base_m / C_MPS + 0.008) * fs_common)) + 4)
+
+    def _pair_delay(i: int, j: int) -> tuple[float, float]:
+        # C_ij(tau) = sum e_i[n] * e_j[n + tau]; positive peak lag means wave arrived at j AFTER i (t_j - t_i > 0)
+        cc = np.fft.irfft(np.conj(f_envs[i]) * f_envs[j], n=n_fft_c) / float(n_min)
+        neg = cc[n_fft_c - max_lag_samp :]
+        pos = cc[: max_lag_samp + 1]
+        win = np.concatenate([neg, pos])
+        lags = np.arange(-max_lag_samp, max_lag_samp + 1, dtype=np.float64)
+        pk = int(np.argmax(win))
+        med_w = float(np.median(win))
+        mad_w = float(np.median(np.abs(win - med_w))) * 1.4826 + 1e-9
+        snr_z = (float(win[pk]) - med_w) / mad_w
+        dlt = 0.0
+        if 0 < pk < len(win) - 1:
+            y0, y1, y2 = float(win[pk - 1]), float(win[pk]), float(win[pk + 1])
+            den = y0 - 2.0 * y1 + y2
+            if den < -1e-12:
+                dlt = 0.5 * (y0 - y2) / den
+        return float(lags[pk] + dlt) / fs_common, snr_z
+
+    pairs = []
+    for i in range(len(stations)):
+        for j in range(i + 1, len(stations)):
+            dt_ij, snr_ij = _pair_delay(i, j)
+            pairs.append((i, j, dt_ij, snr_ij))
+    dt_obs = np.array([p[2] for p in pairs], dtype=np.float64)
+    b_vecs = np.array([r_st[j] - r_st[i] for i, j, _, _ in pairs], dtype=np.float64)
+    min_snr_z = min(p[3] for p in pairs)
+
+    # Model A: Infinite-range Euclidean plane wave (dt_ij = -(r_j - r_i) . s_hat / c)
+    s_lst = np.linalg.lstsq(-b_vecs / C_MPS, dt_obs, rcond=None)[0]
+    s_norm = max(1e-9, float(np.linalg.norm(s_lst)))
+    s_init = s_lst / s_norm
+    dec_0 = math.asin(float(np.clip(s_init[2], -1.0, 1.0)))
+    lon_0_s = math.atan2(float(s_init[1]), float(s_init[0]))
+
+    def _pw_res(ang: np.ndarray) -> np.ndarray:
+        dc, ln = float(ang[0]), float(ang[1])
+        sh = np.array([math.cos(dc) * math.cos(ln), math.cos(dc) * math.sin(ln), math.sin(dc)])
+        return (-(b_vecs @ sh) / C_MPS) - dt_obs
+
+    sol_pw = solve_nls(_pw_res, np.array([dec_0, lon_0_s]), [-0.5 * math.pi, -2.0 * math.pi], [0.5 * math.pi, 2.0 * math.pi])
+    rms_plane_us = float(np.sqrt(np.mean(sol_pw.fun ** 2))) * 1e6
+    dec_ece, lon_ece = float(sol_pw.x[0]), float(sol_pw.x[1])
+    nd_a = (t0_ref / 86400.0 + 2440587.5) - 2451545.0
+    gmst_deg_a = (280.46061837 + 360.98564736629 * nd_a) % 360.0
+    ra_j2000 = (gmst_deg_a + math.degrees(lon_ece)) % 360.0
+    dec_j2000 = math.degrees(dec_ece)
+
+    # Model B: Curved spherical wavefront on WGS84 Earth surface (h = 0) & general 3D finite-range space
+    lats_g = np.linspace(-78.0, 78.0, 53)
+    lons_g = np.linspace(-180.0, 177.0, 120)
+    la2, lo2 = np.radians(lats_g)[:, None], np.radians(lons_g)[None, :]
+    nc_g = WGS84_A / np.sqrt(1.0 - WGS84_E2 * np.sin(la2) ** 2)
+    px = (nc_g * np.cos(la2) * np.cos(lo2)).ravel()
+    py = (nc_g * np.cos(la2) * np.sin(lo2)).ravel()
+    pz = np.broadcast_to(nc_g * (1.0 - WGS84_E2) * np.sin(la2), (len(lats_g), len(lons_g))).ravel()
+    pts_surf = np.stack([px, py, pz], axis=1)  # (6360, 3)
+    dists_k = np.linalg.norm(r_st[:, None, :] - pts_surf[None, :, :], axis=2)  # (K, 6360)
+    ss_surf = np.zeros(len(pts_surf), dtype=np.float64)
+    for idx_p, (i, j, dt_ij, _) in enumerate(pairs):
+        ss_surf += (((dists_k[j] - dists_k[i]) / C_MPS) - dt_ij) ** 2
+    best_g = int(np.argmin(ss_surf))
+    lat_s0 = float(lats_g[best_g // len(lons_g)])
+    lon_s0 = float(lons_g[best_g % len(lons_g)])
+
+    def _surf_res(x: np.ndarray) -> np.ndarray:
+        ps = wgs84_ecef(float(x[0]), float(x[1]), 0.0)
+        dk = np.linalg.norm(r_st - ps[None, :], axis=1)
+        return np.array([(dk[j] - dk[i]) / C_MPS - dt_ij for i, j, dt_ij, _ in pairs])
+
+    sol_surf = solve_nls(_surf_res, np.array([lat_s0, lon_s0]), [-85.0, -360.0], [85.0, 360.0], max_nfev=90)
+    rms_surf_us = float(np.sqrt(np.mean(sol_surf.fun ** 2))) * 1e6
+
+    # Also test elevated finite-range 3D source (LEO / GEO / Cislunar parallax)
+    best_3d = (rms_surf_us, float(sol_surf.x[0]), ((float(sol_surf.x[1]) + 180.0) % 360.0) - 180.0, 0.0)
+    for log10_h in (2.8, 4.55, 5.58):
+        def _sp3_res(x: np.ndarray) -> np.ndarray:
+            ps = wgs84_ecef(float(x[0]), float(x[1]), (10.0 ** float(x[2])) * 1000.0)
+            dk = np.linalg.norm(r_st - ps[None, :], axis=1)
+            return np.array([(dk[j] - dk[i]) / C_MPS - dt_ij for i, j, dt_ij, _ in pairs])
+
+        s3 = solve_nls(_sp3_res, np.array([dec_j2000 if abs(dec_j2000) < 80 else 0.0, math.degrees(lon_ece), log10_h]), [-85.0, -360.0, 0.5], [85.0, 360.0, 6.2], max_nfev=90)
+        r3_us = float(np.sqrt(np.mean(s3.fun ** 2))) * 1e6
+        if r3_us < best_3d[0]:
+            best_3d = (r3_us, float(s3.x[0]), ((float(s3.x[1]) + 180.0) % 360.0) - 180.0, 10.0 ** float(s3.x[2]))
+
+    rms_curv_us, lat_c, lon_c, alt_c_km = best_3d
+    if rms_plane_us <= 1.25 * rms_curv_us or alt_c_km > 800_000.0:
+        print(json.dumps({
+            "mode": "HBT_INTENSITY_INTERFEROMETER",
+            "wavefront_regime": "EXTRASOLAR_PLANE_WAVE",
+            "stations_used": len(stations),
+            "min_coincidence_sigma": round(min_snr_z, 2),
+            "ra_j2000_deg": round(ra_j2000, 3),
+            "dec_j2000_deg": round(dec_j2000, 3),
+            "plane_wave_rms_us": round(rms_plane_us, 2),
+            "curved_wave_rms_us": round(rms_curv_us, 2),
+        }, indent=2))
+    else:
+        if rms_surf_us <= 1.20 * rms_curv_us or alt_c_km <= 25.0:
+            reg_lbl = "TERRESTRIAL_EMITTER"
+            lat_c = float(sol_surf.x[0])
+            lon_c = ((float(sol_surf.x[1]) + 180.0) % 360.0) - 180.0
+            alt_c_km = 0.0
+            rms_curv_us = rms_surf_us
+        elif alt_c_km <= 25_000.0:
+            reg_lbl = "LEO_OR_MEO_SPACECRAFT"
+        elif alt_c_km <= 50_000.0:
+            reg_lbl = "GEOSTATIONARY_BELT"
+        else:
+            reg_lbl = "CISLUNAR_SPACE"
+        print(json.dumps({
+            "mode": "HBT_INTENSITY_INTERFEROMETER",
+            "wavefront_regime": reg_lbl,
+            "stations_used": len(stations),
+            "min_coincidence_sigma": round(min_snr_z, 2),
+            "origin_lat_deg": round(lat_c, 3),
+            "origin_lon_deg": round(lon_c, 3),
+            "origin_alt_km": round(alt_c_km, 2),
+            "curved_wave_rms_us": round(rms_curv_us, 2),
+            "plane_wave_rms_us": round(rms_plane_us, 2),
+        }, indent=2))
+
+
+def cmd_blind_audit(args: argparse.Namespace) -> None:
+    """Audit an untrusted or public receiver's claimed coordinates and UTC clock against natural sky physics."""
+    b_pos = io.StringIO()
+    with contextlib.redirect_stdout(b_pos):
+        cmd_blind_coldstart(argparse.Namespace(
+            survey_json=args.survey_json,
+            passes=list(args.passes or []),
+            no_satellites=bool(args.no_satellites),
+            no_pilot=bool(args.no_pilot),
+            natural_only=bool(args.natural_only),
+        ))
+    sol_pos = json.loads(b_pos.getvalue())
+    phys_lat = float(sol_pos["map_lat_deg"])
+    phys_lon = float(sol_pos["map_lon_deg"])
+
+    b_clk = io.StringIO()
+    with contextlib.redirect_stdout(b_clk):
+        cmd_blind_clock(argparse.Namespace(
+            survey_json=args.survey_json,
+            passes=list(args.passes or []),
+            lat=phys_lat,
+            lon=phys_lon,
+            reference_date="",
+            no_satellites=bool(args.no_satellites),
+            natural_only=bool(args.natural_only),
+        ))
+    sol_clk = json.loads(b_clk.getvalue())
+    clk_off_s = float(sol_clk["map_clock_offset_seconds"])
+
+    # Geodesic distance between claimed and sky-measured coordinates
+    p1, l1 = math.radians(float(args.claimed_lat)), math.radians(float(args.claimed_lon))
+    p2, l2 = math.radians(phys_lat), math.radians(phys_lon)
+    hav = math.sin(0.5 * (p2 - p1)) ** 2 + math.cos(p1) * math.cos(p2) * (math.sin(0.5 * (l2 - l1)) ** 2)
+    dist_km = 2.0 * MEAN_EARTH_R_KM * math.asin(min(1.0, math.sqrt(hav)))
+
+    print(json.dumps({
+        "claimed_lat_lon": [float(args.claimed_lat), float(args.claimed_lon)],
+        "physical_lat_lon": [phys_lat, phys_lon],
+        "position_discrepancy_km": round(dist_km, 2),
+        "clock_discrepancy_seconds": round(clk_off_s, 2),
+        "location_spoof_flagged": bool(dist_km > float(args.pos_tol_km)),
+        "clock_tamper_flagged": bool(abs(clk_off_s) > float(args.clock_tol_s)),
+    }, indent=2))
+
+
+def cmd_blind_sense(args: argparse.Namespace) -> None:
+    """Passive geophysical sensing: coastal HF Bragg ocean-wave scatter or multi-station ionospheric N-wave shockwaves."""
+    if getattr(args, "shock_stations", None):
+        specs = list(args.shock_stations)
+        if len(specs) < 3:
+            raise SystemExit("--shock-stations requires at least 3 station carrier tracks")
+        obs_arr: list[tuple[float, float, float]] = []
+        for sp in specs:
+            st = _load_uncontrolled_station(sp)
+            tk = st["t_track"]
+            fk = st["f_track"]
+            dt_s = float(np.median(np.diff(tk))) if len(tk) > 1 else 1.0
+            df_det = fk - np.polyval(np.polyfit(tk - tk[0], fk, 1), tk - tk[0])
+            # Bipolar N-wave matched filter kernel: -u * exp(-0.5 * u^2) over characteristic 25s acoustic-gravity period
+            hw = max(3, int(round(35.0 / max(0.1, dt_s))))
+            u_k = np.linspace(-2.5, 2.5, 2 * hw + 1)
+            kern = -u_k * np.exp(-0.5 * u_k * u_k)
+            kern /= np.linalg.norm(kern)
+            mf = np.abs(np.convolve(df_det, kern[::-1], mode="same"))
+            i_pk = int(np.argmax(mf))
+            obs_arr.append((st["lat"], st["lon"], float(tk[i_pk])))
+
+        t_min = min(x[2] for x in obs_arr)
+        lat_init = float(np.mean([x[0] for x in obs_arr]))
+        lon_init = float(np.mean([x[1] for x in obs_arr]))
+        h_ion_km = 250.0
+
+        def _agw_res(p: np.ndarray) -> np.ndarray:
+            la_e, lo_e, t_org, v_kms = float(p[0]), float(p[1]), float(p[2]), float(p[3])
+            p_ep, l_ep = math.radians(la_e), math.radians(lo_e)
+            res = []
+            for s_la, s_lo, t_a in obs_arr:
+                ps, ls = math.radians(s_la), math.radians(s_lo)
+                hv = math.sin(0.5 * (ps - p_ep)) ** 2 + math.cos(p_ep) * math.cos(ps) * (math.sin(0.5 * (ls - l_ep)) ** 2)
+                d_gc = 2.0 * MEAN_EARTH_R_KM * math.asin(min(1.0, math.sqrt(hv)))
+                slant_km = math.hypot(d_gc, h_ion_km)
+                res.append((t_org + slant_km / v_kms) - t_a)
+            return np.array(res, dtype=np.float64)
+
+        best_sh = None
+        for dlat_s in (-4.0, 0.0, 4.0):
+            for dlon_s in (-4.0, 0.0, 4.0):
+                sol_sh = solve_nls(
+                    _agw_res,
+                    np.array([np.clip(lat_init + dlat_s, -80, 80), lon_init + dlon_s, t_min - 900.0, 0.55]),
+                    [-85.0, -360.0, t_min - 14400.0, 0.22],
+                    [85.0, 360.0, t_min, 1.15],
+                    max_nfev=120,
+                )
+                rms_s = float(np.sqrt(np.mean(sol_sh.fun ** 2)))
+                if best_sh is None or rms_s < best_sh[0]:
+                    best_sh = (rms_s, sol_sh.x)
+        rms_agw, x_agw = best_sh
+        print(json.dumps({
+            "mode": "IONOSPHERIC_NWAVE_SHOCKWAVE",
+            "stations_used": len(obs_arr),
+            "epicenter_lat_deg": round(float(x_agw[0]), 3),
+            "epicenter_lon_deg": round(((float(x_agw[1]) + 180.0) % 360.0) - 180.0, 3),
+            "origin_utc": round(float(x_agw[2]), 2),
+            "propagation_speed_mps": round(float(x_agw[3]) * 1000.0, 1),
+            "arrival_rms_seconds": round(rms_agw, 3),
+        }, indent=2))
+        return
+
+    if not getattr(args, "iq_file", None) or not getattr(args, "freq_mhz", None):
+        raise SystemExit("blind-sense requires either --shock-stations or (--iq-file <path> --freq-mhz <MHz>)")
+
+    f_hz = float(args.freq_mhz) * 1e6
+    p_iq = pathlib.Path(args.iq_file)
+    fs = float(args.rate_hz)
+    if p_iq.suffix.lower() == ".wav":
+        with wave.open(str(p_iq), "rb") as wf:
+            fs = float(wf.getframerate())
+    iq = load_iq_samples(p_iq).astype(np.complex128)
+    iq -= np.mean(iq)
+
+    # Decimate heavily around dominant carrier peak for sub-0.02 Hz Bragg Doppler spectroscopy
+    n_tot = len(iq)
+    f_grid0 = np.fft.fftshift(np.fft.fftfreq(min(n_tot, 65536), 1.0 / fs))
+    sp0 = np.abs(np.fft.fftshift(np.fft.fft(iq[: len(f_grid0)]))) ** 2
+    f_car = float(f_grid0[int(np.argmax(sp0))])
+    t_v = np.arange(n_tot, dtype=np.float64) / fs
+    bb = iq * np.exp(-2j * math.pi * f_car * t_v)
+    dec_b = max(1, int(fs // 20.0))
+    fs_b = fs / float(dec_b)
+    nb = len(bb) // dec_b
+    bb_low = bb[: nb * dec_b].reshape(nb, dec_b).mean(axis=1)
+    # Fine carrier lock on decimated stream
+    n_pad = max(4096, 1 << int(math.ceil(math.log2(4 * len(bb_low)))))
+    win_b = np.hanning(len(bb_low))
+    sp_b = np.abs(np.fft.fftshift(np.fft.fft(bb_low * win_b, n=n_pad))) ** 2
+    fg_b = np.fft.fftshift(np.fft.fftfreq(n_pad, 1.0 / fs_b))
+    c_mask = np.abs(fg_b) <= 0.12
+    f_fine = float(fg_b[c_mask][int(np.argmax(sp_b[c_mask]))])
+    fg_rel = fg_b - f_fine
+
+    # Exact deep-water gravity-wave Bragg frequency: f_B = sqrt(g * f_RF / (pi * c))
+    f_bragg = math.sqrt(9.80665 * f_hz / (math.pi * C_MPS))
+    max_curr_df = 0.42 * f_bragg
+    df_cands = np.linspace(-max_curr_df, max_curr_df, 181)
+    p_plus = np.interp(f_bragg + df_cands, fg_rel, sp_b)
+    p_minus = np.interp(-f_bragg + df_cands, fg_rel, sp_b)
+    # Jointly detect symmetric Bragg doublet shifted by radial ocean surface current df_curr
+    score_d = np.log(p_plus + 1e-18) + np.log(p_minus + 1e-18)
+    i_best = int(np.argmax(score_d))
+    df_curr = float(df_cands[i_best])
+    v_curr_mps = (C_MPS * df_curr) / (2.0 * f_hz)
+    pk_p = float(p_plus[i_best])
+    pk_m = float(p_minus[i_best])
+    wind_ratio_db = 10.0 * math.log10((pk_p + 1e-18) / (pk_m + 1e-18))
+
+    # Barrick second-order continuum-to-first-order ratio for significant wave height Hs
+    m_2nd = ((np.abs(fg_rel - df_curr) >= 1.25 * f_bragg) & (np.abs(fg_rel - df_curr) <= 1.75 * f_bragg))
+    e_2nd = float(np.mean(sp_b[m_2nd])) if np.any(m_2nd) else 0.0
+    r_21 = e_2nd / max(1e-18, 0.5 * (pk_p + pk_m))
+    k0 = 2.0 * math.pi * f_hz / C_MPS
+    hs_m = min(15.0, math.sqrt(max(0.0, r_21)) / max(1e-6, 0.45 * k0))
+
+    print(json.dumps({
+        "mode": "HF_BRAGG_OCEAN_SCATTER",
+        "carrier_mhz": round(f_hz / 1e6, 4),
+        "theoretical_bragg_hz": round(f_bragg, 4),
+        "measured_current_shift_hz": round(df_curr, 4),
+        "radial_ocean_current_mps": round(v_curr_mps, 3),
+        "approaching_to_receding_db": round(wind_ratio_db, 2),
+        "estimated_wave_height_m": round(hs_m, 2),
+    }, indent=2))
+
+
 def _restart_rtl_usb_device() -> str:
     """Restart a wedged RTL2832U (USB 0BDA:2838) through pnputil on Windows; requires an elevated token."""
     if os.name != "nt":
@@ -4150,7 +4855,153 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
             and abs(((float(res_osw["estimated_origin_lon_deg"]) - lon_tx_true + 180.0) % 360.0) - 180.0) <= 3.6
         )
 
-    all_ok = all_ok and ok_clock and ok_ori_sat and ok_ori_sw
+        # 3d) blind-array verification: (i) extrasolar plane-wave parallax sieve, (ii) dark terrestrial TDOA, (iii) 6-DOF live thruster burn
+        st_coords = [(38.43, -79.84), (53.23, -2.30), (35.24, -116.79), (18.34, -66.75)]
+        fs_arr = 20_000.0
+        n_arr = 8000
+        base_burst = np.zeros(n_arr, dtype=np.float64)
+        for pk_i, amp_i in [(3600, 14.0), (3950, 9.5), (4420, 12.0)]:
+            u_t = (np.arange(n_arr) - pk_i) / 14.0
+            base_burst += amp_i * np.exp(-0.5 * u_t * u_t)
+
+        # (i) Extrasolar transient at J2000 (RA = 83.63 deg, Dec = +22.01 deg) across 4 unlocked continental receivers
+        t0_arr = 1_704_320_000.0
+        nd_ar = (t0_arr / 86400.0 + 2440587.5) - 2451545.0
+        gmst_ar = math.radians((280.46061837 + 360.98564736629 * nd_ar) % 360.0)
+        ra_tr, dec_tr = math.radians(83.63), math.radians(22.01)
+        lon_ece_tr = ra_tr - gmst_ar
+        s_hat_tr = np.array([math.cos(dec_tr) * math.cos(lon_ece_tr), math.cos(dec_tr) * math.sin(lon_ece_tr), math.sin(dec_tr)])
+        r_arr = [wgs84_ecef(la, lo) for la, lo in st_coords]
+        pw_specs = []
+        t_grid_a = np.arange(n_arr, dtype=np.float64) / fs_arr
+        for idx_k, ((la, lo), rk) in enumerate(zip(st_coords, r_arr)):
+            dt_k = -float(np.dot(rk - r_arr[0], s_hat_tr)) / C_MPS
+            env_k = np.interp(t_grid_a - dt_k, t_grid_a, base_burst, left=0.0, right=0.0)
+            # Multiply by random unlocked local oscillator phase + arbitrary station gain + thermal noise
+            gain_k = 0.4 + 2.5 * idx_k
+            sig_k = gain_k * (np.sqrt(env_k + 0.2) * np.exp(1j * (2.0 * math.pi * (410.0 * idx_k) * t_grid_a + rng.uniform(0, 6.28))) + 0.15 * (rng.normal(size=n_arr) + 1j * rng.normal(size=n_arr)))
+            p_k = pathlib.Path(td_inv) / f"pw_{idx_k}.cf32"
+            sig_k.astype(np.complex64).tofile(p_k)
+            p_j = pathlib.Path(td_inv) / f"pw_{idx_k}.json"
+            p_j.write_text(json.dumps({"t0_utc": t0_arr, "rate_hz": fs_arr, "envelope": (np.abs(sig_k) ** 2).tolist()}), encoding="utf-8")
+            pw_specs.append(f"{la},{lo},{p_j}")
+        b_apw = io.StringIO()
+        with contextlib.redirect_stdout(b_apw):
+            cmd_blind_array(argparse.Namespace(stations=pw_specs, satnogs_obs=None, freq_mhz=None, rate_hz=int(fs_arr)))
+        res_apw = json.loads(b_apw.getvalue())
+        ok_arr_pw = (
+            res_apw["wavefront_regime"] == "EXTRASOLAR_PLANE_WAVE"
+            and abs(((float(res_apw["ra_j2000_deg"]) - 83.63 + 180.0) % 360.0) - 180.0) <= 2.0
+            and abs(float(res_apw["dec_j2000_deg"]) - 22.01) <= 2.0
+        )
+
+        # (ii) Dark terrestrial emitter at (+36.20, -95.90) via curved-wavefront HBT TDOA
+        p_tx_e = wgs84_ecef(36.20, -95.90, 0.0)
+        d0_e = float(np.linalg.norm(r_arr[0] - p_tx_e))
+        tr_specs = []
+        for idx_k, ((la, lo), rk) in enumerate(zip(st_coords, r_arr)):
+            dt_k = (float(np.linalg.norm(rk - p_tx_e)) - d0_e) / C_MPS
+            env_k = np.interp(t_grid_a - dt_k, t_grid_a, base_burst, left=0.0, right=0.0) + rng.normal(0.0, 0.25, size=n_arr)
+            p_j = pathlib.Path(td_inv) / f"tr_{idx_k}.json"
+            p_j.write_text(json.dumps({"t0_utc": t0_arr, "rate_hz": fs_arr, "envelope": env_k.tolist()}), encoding="utf-8")
+            tr_specs.append(f"{la},{lo},{p_j}")
+        b_atr = io.StringIO()
+        with contextlib.redirect_stdout(b_atr):
+            cmd_blind_array(argparse.Namespace(stations=tr_specs, satnogs_obs=None, freq_mhz=None, rate_hz=int(fs_arr)))
+        res_atr = json.loads(b_atr.getvalue())
+        ok_arr_tr = (
+            res_atr["wavefront_regime"] == "TERRESTRIAL_EMITTER"
+            and abs(float(res_atr["origin_lat_deg"]) - 36.20) <= 0.8
+            and abs(float(res_atr["origin_lon_deg"]) - (-95.90)) <= 0.8
+        )
+
+        # (iii) Multi-station 6-DOF FDOA tracking a maneuvering LEO spacecraft executing a +25.0 m/s mid-pass thruster burn
+        f0_m = 1_626_250_000.0
+        st_leo = [(36.0, -82.0), (42.5, -73.0), (33.5, -90.0), (44.0, -86.0)]
+        r_mid_m = wgs84_ecef(39.0, -82.5, 620_000.0)
+        u_up_m = r_mid_m / np.linalg.norm(r_mid_m)
+        u_e_m = np.array([-math.sin(math.radians(-82.5)), math.cos(math.radians(-82.5)), 0.0])
+        u_n_m = np.cross(u_up_m, u_e_m)
+        v_mid_m = math.sqrt(GM_EARTH / np.linalg.norm(r_mid_m)) * u_n_m
+        dv_burn_true = 25.0 * u_n_m
+        rm_mag = float(np.linalg.norm(r_mid_m))
+        z2_m = (r_mid_m[2] / rm_mag) ** 2
+        j2_m = 1.5 * WGS84_J2 * ((WGS84_A / rm_mag) ** 2)
+        g_m0 = -(GM_EARTH / (rm_mag ** 3)) * np.array([r_mid_m[0] * (1 + j2_m * (1 - 5 * z2_m)), r_mid_m[1] * (1 + j2_m * (1 - 5 * z2_m)), r_mid_m[2] * (1 + j2_m * (3 - 5 * z2_m))])
+        j_m0 = -(GM_EARTH / (rm_mag ** 3)) * (v_mid_m - 3.0 * (float(np.dot(r_mid_m, v_mid_m)) / (rm_mag ** 2)) * r_mid_m)
+        tau_m_v = np.linspace(-65.0, 65.0, 45)
+        fdoa_specs = []
+        for idx_k, (la, lo) in enumerate(st_leo):
+            rk0 = wgs84_ecef(la, lo)
+            th_v = OMEGA_EARTH * tau_m_v
+            rx = rk0[0] * np.cos(th_v) - rk0[1] * np.sin(th_v)
+            ry = rk0[0] * np.sin(th_v) + rk0[1] * np.cos(th_v)
+            r_ob = np.stack([rx, ry, np.full_like(tau_m_v, rk0[2])], axis=1)
+            v_ob = np.stack([-OMEGA_EARTH * ry, OMEGA_EARTH * rx, np.zeros_like(tau_m_v)], axis=1)
+            tc = tau_m_v[:, None]
+            wv_t = 0.5 * (1.0 + np.tanh(tc / 4.0))
+            wr_t = 0.5 * (tc + 4.0 * np.log(np.cosh(tc / 4.0)))
+            rs = r_mid_m[None, :] + v_mid_m[None, :] * tc + 0.5 * g_m0[None, :] * (tc ** 2) + (1.0 / 6.0) * j_m0[None, :] * (tc ** 3) + wr_t * dv_burn_true[None, :]
+            vs = v_mid_m[None, :] + g_m0[None, :] * tc + 0.5 * j_m0[None, :] * (tc ** 2) + wv_t * dv_burn_true[None, :]
+            rd = np.sum((rs - r_ob) * (vs - v_ob), axis=1) / np.linalg.norm(rs - r_ob, axis=1)
+            fk_sim = f0_m * (1.0 - rd / C_MPS) + 18_000.0 * idx_k + rng.normal(0.0, 1.5, size=len(tau_m_v))
+            p_f = pathlib.Path(td_inv) / f"fd_{idx_k}.json"
+            p_f.write_text(json.dumps({"f_nom_hz": f0_m, "track": [{"t": float(t0_arr + tv), "f_hz": float(fv)} for tv, fv in zip(tau_m_v, fk_sim)]}), encoding="utf-8")
+            fdoa_specs.append(f"{la},{lo},{p_f}")
+        b_afd = io.StringIO()
+        with contextlib.redirect_stdout(b_afd):
+            cmd_blind_array(argparse.Namespace(stations=fdoa_specs, satnogs_obs=None, freq_mhz=1626.25, rate_hz=48000))
+        res_afd = json.loads(b_afd.getvalue())
+        ok_arr_fd = (
+            res_afd["maneuver_detected"] is True
+            and abs(float(res_afd["altitude_km"]) - 620.0) <= 15.0
+            and abs(float(res_afd["estimated_delta_v_mps"]) - 25.0) <= 3.5
+        )
+
+        # 3e) blind-sense verification: (i) coastal 14.0 MHz Bragg ocean current (+0.65 m/s) & (ii) 4-station ionospheric N-wave shockwave
+        fs_oc = 200.0
+        t_oc = np.arange(int(64.0 * fs_oc), dtype=np.float64) / fs_oc
+        f_rf_oc = 14_000_000.0
+        f_b_true = math.sqrt(9.80665 * f_rf_oc / (math.pi * C_MPS))
+        df_c_true = 2.0 * f_rf_oc * (0.65 / C_MPS)
+        iq_oc = (
+            8.0 * np.exp(2j * math.pi * 12.4 * t_oc)
+            + 1.6 * np.exp(2j * math.pi * (12.4 + f_b_true + df_c_true) * t_oc)
+            + 0.7 * np.exp(2j * math.pi * (12.4 - f_b_true + df_c_true) * t_oc)
+            + 0.08 * (rng.normal(size=len(t_oc)) + 1j * rng.normal(size=len(t_oc)))
+        )
+        p_oc = pathlib.Path(td_inv) / "ocean.cf32"
+        iq_oc.astype(np.complex64).tofile(p_oc)
+        b_soc = io.StringIO()
+        with contextlib.redirect_stdout(b_soc):
+            cmd_blind_sense(argparse.Namespace(iq_file=str(p_oc), freq_mhz=14.0, rate_hz=int(fs_oc), shock_stations=None))
+        res_soc = json.loads(b_soc.getvalue())
+        ok_sense_oc = abs(float(res_soc["radial_ocean_current_mps"]) - 0.65) <= 0.12 and float(res_soc["approaching_to_receding_db"]) > 3.0
+
+        ep_lat_t, ep_lon_t, t_airburst, v_agw_t = 19.40, -155.30, 1_704_310_000.0, 0.54
+        sh_st = [(21.31, -157.86), (19.72, -155.08), (22.09, -159.52), (20.79, -156.33)]
+        t_sh_v = np.linspace(0.0, 1800.0, 901)
+        sh_specs = []
+        for idx_k, (sla, slo) in enumerate(sh_st):
+            hv_s = math.sin(0.5 * math.radians(sla - ep_lat_t)) ** 2 + math.cos(math.radians(ep_lat_t)) * math.cos(math.radians(sla)) * (math.sin(0.5 * math.radians(slo - ep_lon_t)) ** 2)
+            d_s = 2.0 * MEAN_EARTH_R_KM * math.asin(math.sqrt(hv_s))
+            t_arr_k = (t_airburst - t_airburst) + math.hypot(d_s, 250.0) / v_agw_t
+            u_nw = (t_sh_v - t_arr_k) / 28.0
+            f_nw = 15_000_000.0 - 2.4 * u_nw * np.exp(-0.5 * u_nw * u_nw) + rng.normal(0.0, 0.08, size=len(t_sh_v))
+            p_sh = pathlib.Path(td_inv) / f"sh_{idx_k}.json"
+            p_sh.write_text(json.dumps({"f_nom_hz": 15e6, "track": [{"t": float(t_airburst + tv), "f_hz": float(fv)} for tv, fv in zip(t_sh_v, f_nw)]}), encoding="utf-8")
+            sh_specs.append(f"{sla},{slo},{p_sh}")
+        b_ssh = io.StringIO()
+        with contextlib.redirect_stdout(b_ssh):
+            cmd_blind_sense(argparse.Namespace(iq_file=None, freq_mhz=None, rate_hz=48000, shock_stations=sh_specs))
+        res_ssh = json.loads(b_ssh.getvalue())
+        ok_sense_sh = (
+            abs(float(res_ssh["epicenter_lat_deg"]) - ep_lat_t) <= 0.6
+            and abs(float(res_ssh["epicenter_lon_deg"]) - ep_lon_t) <= 0.6
+            and abs(float(res_ssh["propagation_speed_mps"]) - 540.0) <= 45.0
+        )
+
+    all_ok = all_ok and ok_clock and ok_ori_sat and ok_ori_sw and ok_arr_pw and ok_arr_tr and ok_arr_fd and ok_sense_oc and ok_sense_sh
 
     out = {
         "selftest_ok": bool(all_ok),
@@ -4169,6 +5020,15 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
         "blind_origin_recovery": {
             "sso_cubesat_ok": bool(ok_ori_sat),
             "oth_skywave_ok": bool(ok_ori_sw),
+        },
+        "blind_array_recovery": {
+            "extrasolar_parallax_sieve_ok": bool(ok_arr_pw),
+            "terrestrial_hbt_tdoa_ok": bool(ok_arr_tr),
+            "fdoa_6dof_thruster_burn_ok": bool(ok_arr_fd),
+        },
+        "blind_sense_recovery": {
+            "bragg_ocean_current_ok": bool(ok_sense_oc),
+            "ionospheric_nwave_shock_ok": bool(ok_sense_sh),
         },
         "zero_geography_coldstart_benchmarks": bench_results,
     }
@@ -4275,6 +5135,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_bori.add_argument("--rate-hz", type=int, default=2_048_000, help="Sample rate in Hz for raw IQ files (default: 2048000)")
     p_bori.add_argument("--no-pilot", action="store_true")
     p_bori.set_defaults(func=cmd_blind_origin)
+
+    p_barr = sub.add_parser("blind-array", help="Aggregate uncontrolled public/remote radios via HBT parallax interferometry or 6-DOF FDOA.")
+    p_barr.add_argument("--stations", nargs="*", default=[], help="Station specs 'lat,lon,path_or_uri' (.wav/.iq/.json, kiwi://, spyserver://, https://)")
+    p_barr.add_argument("--satnogs-obs", nargs="*", type=int, default=None, help="Optional public SatNOGS observation IDs to inspect")
+    p_barr.add_argument("--freq-mhz", type=float, default=None, help="Nominal carrier frequency in MHz for FDOA")
+    p_barr.add_argument("--rate-hz", type=int, default=48_000, help="Default sample rate for raw headerless IQ files")
+    p_barr.set_defaults(func=cmd_blind_array)
+
+    p_baud = sub.add_parser("blind-audit", help="Audit an untrusted receiver's claimed (lat, lon) and UTC clock against physical sky observables.")
+    p_baud.add_argument("--survey-json", required=True)
+    p_baud.add_argument("--passes", nargs="*", default=[])
+    p_baud.add_argument("--claimed-lat", type=float, required=True)
+    p_baud.add_argument("--claimed-lon", type=float, required=True)
+    p_baud.add_argument("--pos-tol-km", type=float, default=250.0)
+    p_baud.add_argument("--clock-tol-s", type=float, default=900.0)
+    p_baud.add_argument("--no-satellites", action="store_true")
+    p_baud.add_argument("--no-pilot", action="store_true")
+    p_baud.add_argument("--natural-only", action="store_true")
+    p_baud.set_defaults(func=cmd_blind_audit)
+
+    p_bsen = sub.add_parser("blind-sense", help="Measure coastal HF Bragg ocean currents/waves or triangulate ionospheric N-wave shockwaves.")
+    p_bsen.add_argument("--iq-file", default=None, help="Coastal HF IQ or WAV file for Bragg ocean scatter")
+    p_bsen.add_argument("--freq-mhz", type=float, default=None, help="HF carrier frequency in MHz for Bragg ocean scatter")
+    p_bsen.add_argument("--rate-hz", type=int, default=48_000)
+    p_bsen.add_argument("--shock-stations", nargs="*", default=None, help="3+ 'lat,lon,track.json' specs for N-wave shockwave triangulation")
+    p_bsen.set_defaults(func=cmd_blind_sense)
 
     p_tl = sub.add_parser("tle-locate", help="Blind whole-Earth two-pass Doppler geolocation against an offline TLE catalog.")
     p_tl.add_argument("pass1")

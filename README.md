@@ -8,7 +8,7 @@ $$
 \cos\phi = \frac{\lVert \hat{\mathbf{q}}_j - \hat{\mathbf{q}}_i \rVert}{2\sin\left(\frac{1}{2}\Omega_{\mathrm{eff}}(t_j - t_i)\right)}, \qquad \hat{\mathbf{z}}_{\mathrm{spin}} = \pm\frac{(\hat{\mathbf{q}}_1 - \hat{\mathbf{q}}_0) \times (\hat{\mathbf{q}}_2 - \hat{\mathbf{q}}_0)}{\lVert (\hat{\mathbf{q}}_1 - \hat{\mathbf{q}}_0) \times (\hat{\mathbf{q}}_2 - \hat{\mathbf{q}}_0) \rVert}, \qquad \cos i = (\hat{\mathbf{z}}_{\mathrm{spin}})_z
 $$
 
-Multi-plane campaigns jointly solve $(h, i, N)$ with station-keeping marginalization and pear-shaped Earth $J_3$ frozen-perigee hemisphere breaking, using `--no-pilot` (receiver pre-warming plus 52 s Newton-cooling exponential projection), `hi-pilot` (`1,420.4058 MHz` Galactic hydrogen calibration), or `--allow-tx` (Flipper Zero `0483:5740` L-band harmonic pilot). At a calibrated station, `blind-clock` recovers absolute UTC across a `±12 h` blackout and `blind-origin` classifies and locates unknown orbital, airborne, sidereal, stationary, or over-the-horizon shortwave skywave emitters.
+Multi-plane campaigns jointly solve $(h, i, N)$ with station-keeping marginalization and pear-shaped Earth $J_3$ frozen-perigee hemisphere breaking, using `--no-pilot` (receiver pre-warming plus 52 s Newton-cooling exponential projection), `hi-pilot` (`1,420.4058 MHz` Galactic hydrogen calibration), or `--allow-tx` (Flipper Zero `0483:5740` L-band harmonic pilot). At a calibrated station, `blind-clock` recovers absolute UTC across a `±12 h` blackout and `blind-origin` classifies and locates unknown orbital, airborne, sidereal, stationary, or over-the-horizon shortwave skywave emitters. Across uncontrolled public or remote receivers (`kiwi://` WebSocket IQ, `spyserver://` TCP IQ, SatNOGS observations, or `.wav`/`.iq` recordings), `blind-array` performs unlocked Hanbury Brown–Twiss intensity interferometry—separating extrasolar plane waves from curved terrestrial, LEO, GEO, and cislunar wavefronts—and 6-DOF multi-station FDOA state and thruster-burn (`\Delta v`) estimation, while `blind-audit` flags spoofed station coordinates or tampered clocks and `blind-sense` measures coastal HF Bragg ocean currents $(\pm\sqrt{g f / \pi c})$ and concentric ionospheric N-wave shockwaves.
 
 ## Setup and Verification
 
@@ -29,6 +29,9 @@ python blindfix.py selftest
 | `coldstart-survey` | Record bracketed F2 skywave, `50.3 MHz` meteor, and `49 / 408 / 446.5 MHz` Galactic epochs plus an optional LEO pass. |
 | `blind-clock` | Recover absolute UTC clock offset and ISO-8601 timestamp at a known `(--lat, --lon)` during a GPS/NTP blackout. |
 | `blind-origin` | Classify and geolocate an unknown orbital, airborne, sidereal, stationary, or OTH HF skywave emitter from JSON or raw IQ/WAV at `(--lat, --lon)`. |
+| `blind-array` | Aggregate uncontrolled public/remote receivers (`kiwi://`, `spyserver://`, `.wav`, `.iq`, `--satnogs-obs`) via HBT wavefront-parallax interferometry or 6-DOF FDOA with thruster-burn detection. |
+| `blind-audit` | Audit an untrusted receiver's self-reported `(--claimed-lat, --claimed-lon)` and UTC clock against physical sky observables. |
+| `blind-sense` | Measure coastal HF Bragg ocean surface currents and wave state (`--iq-file`) or triangulate concentric ionospheric N-wave shockwaves (`--shock-stations`). |
 | `hi-pilot` / `pilot` | Measure receiver `ppm` off Galactic `1,420.4058 MHz` hydrogen (`hi-pilot`) or a Flipper sub-GHz harmonic (`pilot --allow-tx`). |
 | `leo-arc` / `fit-orbit` | Capture segmented L-band carrier bursts (`leo-arc`) and invert for spherical/oblate altitude and planetary `GM` (`fit-orbit`). |
 | `tle-locate` / `ephem` | Benchmark two-pass geolocation against an offline `--tle` file (`tle-locate`) or print zenith J2000/Galactic coordinates and LSR velocity (`ephem`). |
@@ -51,6 +54,11 @@ python blindfix.py fit-orbit survey2.json --lat 48.14 --no-pilot
 # Blackout UTC clock recovery and single-station unknown signal origin localization
 python blindfix.py blind-clock --survey-json sky_run/hf_diurnal.json --lat 39.74 --lon -104.99
 python blindfix.py blind-origin survey1.json --lat 48.14 --lon 11.58 --no-pilot
+
+# Uncontrolled multi-station HBT parallax interferometry, spoof auditing, and Bragg ocean sensing
+python blindfix.py blind-array --stations 38.43,-79.84,kiwi://host1:8073/14074/8 53.23,-2.30,kiwi://host2:8073/14074/8 18.34,-66.75,rx3.wav
+python blindfix.py blind-audit --survey-json sky_run/hf_diurnal.json --claimed-lat 39.74 --claimed-lon -104.99 --no-satellites
+python blindfix.py blind-sense --iq-file coastal_14mhz.wav --freq-mhz 14.0
 ```
 
 ## Operational Privacy
