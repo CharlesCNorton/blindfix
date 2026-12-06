@@ -22,7 +22,8 @@ Commands:
     python blindfix.py blind-tectonic --stations lat,lon,epochs.json ...
     python blindfix.py blind-sprites --paths tx_lat,tx_lon,rx_lat,rx_lon,path.json ...
     python blindfix.py blind-grid --stations lat,lon,iq_or_json ... [--rate-hz 48000]
-    python blindfix.py blind-haloscope [--stations lat,lon,iq_or_uri ... | --stations-file nodes.txt | --modes-only]
+    python blindfix.py blind-haloscope [--auto-global | --stations-file nodes.txt | --modes-only]
+    python blindfix.py blind-harvest --freq-khz 20.0 --seconds 10 --out-dir global_run [--max-stations 0]
     python blindfix.py hi-pilot [--lat <deg> --lon <deg>] --cycles 12
     python blindfix.py pilot --allow-tx
     python blindfix.py leo-arc --segments 3 --seg-seconds 45 [--allow-tx] --out pass1.json
@@ -53,6 +54,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import socket
@@ -3600,13 +3602,19 @@ def _http_get_bytes(url: str, timeout: float = 20.0) -> bytes:
     return raw
 
 
-def capture_kiwisdr_iq(host: str, port: int, freq_khz: float, seconds: float) -> tuple[np.ndarray, float, float]:
+def capture_kiwisdr_iq(
+    host: str,
+    port: int,
+    freq_khz: float,
+    seconds: float,
+    return_gps_flag: bool = False,
+) -> tuple[np.ndarray, float, float] | tuple[np.ndarray, float, float, bool]:
     """Stream GPSDO-nanosecond-aligned 12 kHz complex IQ directly from a public KiwiSDR WebSocket endpoint."""
     ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
     ts_tag = int(time.time())
     path = f"/kiwi/{ts_tag}/SND"
-    with socket.create_connection((host, int(port)), timeout=10.0) as sock:
-        sock.settimeout(8.0)
+    with socket.create_connection((host, int(port)), timeout=6.0) as sock:
+        sock.settimeout(6.0)
         hs = (
             f"GET {path} HTTP/1.1\r\n"
             f"Host: {host}:{port}\r\n"
@@ -3648,7 +3656,7 @@ def capture_kiwisdr_iq(host: str, port: int, freq_khz: float, seconds: float) ->
         pkt_gps: list[tuple[int, float]] = []
         n_got = 0
         t_wall_start = time.time()
-        t_deadline = t_wall_start + seconds + 12.0
+        t_deadline = t_wall_start + seconds + 7.5
         while (sr_exact is None or n_got < int(round((seconds + 1.0) * sr_exact))) and time.time() < t_deadline:
             b0, b1 = _rx_bytes(2)
             opcode = b0 & 0x0F
@@ -3717,15 +3725,20 @@ def capture_kiwisdr_iq(host: str, port: int, freq_khz: float, seconds: float) ->
             idx_f = (np.arange(n_out, dtype=np.float64) / rate_nom) * sr_gps
             x_idx = np.arange(len(iq_raw), dtype=np.float64)
             iq_sync = np.interp(idx_f, x_idx, np.real(iq_raw)) + 1j * np.interp(idx_f, x_idx, np.imag(iq_raw))
+            if return_gps_flag:
+                return iq_sync.astype(np.complex64), rate_nom, t_utc0, True
             return iq_sync.astype(np.complex64), rate_nom, t_utc0
     sr_use = sr_exact if sr_exact is not None else rate_nom
-    return iq_raw[: int(round(seconds * sr_use))].astype(np.complex64), sr_use, t_wall_start
+    iq_trim = iq_raw[: int(round(seconds * sr_use))].astype(np.complex64)
+    if return_gps_flag:
+        return iq_trim, sr_use, t_wall_start, False
+    return iq_trim, sr_use, t_wall_start
 
 
 def capture_spyserver_iq(host: str, port: int, freq_hz: int, seconds: float) -> tuple[np.ndarray, float, float]:
     """Stream raw Int16 complex IQ from a public Airspy SpyServer TCP node."""
-    with socket.create_connection((host, int(port)), timeout=12.0) as sock:
-        sock.settimeout(10.0)
+    with socket.create_connection((host, int(port)), timeout=6.0) as sock:
+        sock.settimeout(6.0)
 
         def _send_cmd(cmd_id: int, body: bytes) -> None:
             sock.sendall(struct.pack("<II", cmd_id, len(body)) + body)
@@ -3782,6 +3795,344 @@ def fetch_satnogs_observations(obs_ids: list[int]) -> list[dict]:
             "archive_url": obj.get("payload") or obj.get("waterfall"),
         })
     return records
+
+
+def discover_global_receivers(
+    freq_hz: float,
+    seconds: float = 8.0,
+    network: str = "all",
+    max_stations: int = 0,
+    min_spacing_km: float = 0.0,
+    require_gps: bool = False,
+) -> list[dict]:
+    """Discover all online open-channel public KiwiSDR (0-32 MHz) and Airspy SpyServer (VHF/UHF/L-band) receivers."""
+    net_m = network.strip().lower()
+    f_hz = float(freq_hz)
+    dur_s = float(seconds)
+    pool_out: list[dict] = []
+
+    if net_m in ("all", "kiwi") and 0.0 <= f_hz <= 32_000_000.0:
+        f_khz = f_hz / 1000.0
+        txt_kw = ""
+        for kw_url in ("http://rx.linkfanel.net/kiwisdr_com.js", "http://kiwisdr.com/.public/"):
+            with contextlib.suppress(Exception):
+                txt_kw = _http_get_bytes(kw_url, timeout=15.0).decode("utf-8", errors="replace")
+                if "[" in txt_kw and "]" in txt_kw:
+                    break
+        if "[" in txt_kw and "]" in txt_kw:
+            arr_s = re.sub(r",\s*\]", "]", txt_kw[txt_kw.index("[") : txt_kw.rindex("]") + 1])
+            with contextlib.suppress(Exception):
+                for nd in json.loads(arr_s):
+                    if str(nd.get("offline", "no")).lower() != "no":
+                        continue
+                    free_sl = int(nd.get("users_max", 0)) - int(nd.get("users", 99))
+                    if free_sl < 1:
+                        continue
+                    fixes = int(nd.get("fixes_min", 0))
+                    if require_gps and fixes < 1:
+                        continue
+                    m_gps = re.search(r"\(([-\d.]+),\s*([-\d.]+)\)", str(nd.get("gps", "")))
+                    if not m_gps:
+                        continue
+                    lat, lon = float(m_gps.group(1)), float(m_gps.group(2))
+                    if abs(lat) < 0.01 and abs(lon) < 0.01:
+                        continue
+                    b_str = str(nd.get("bands", "0-30000000"))
+                    m_b = re.match(r"(\d+)-(\d+)", b_str)
+                    if m_b and not (float(m_b.group(1)) <= f_hz <= float(m_b.group(2))):
+                        continue
+                    m_u = re.match(r"https?://([^/:]+)(?::(\d+))?", str(nd.get("url", "")))
+                    if not m_u:
+                        continue
+                    host, port = m_u.group(1), int(m_u.group(2) or 8073)
+                    snr_tok = str(nd.get("snr", "0,0")).split(",")[0]
+                    snr_v = int(snr_tok) if snr_tok.isdigit() else 0
+                    uri = f"kiwi://{host}:{port}/{f_khz:.3f}/{dur_s:.1f}"
+                    pool_out.append({
+                        "net": "kiwi",
+                        "host": host,
+                        "port": port,
+                        "lat": lat,
+                        "lon": lon,
+                        "has_gps": fixes >= 1,
+                        "fixes_min": fixes,
+                        "snr_db": snr_v,
+                        "free_slots": free_sl,
+                        "uri": uri,
+                        "spec": f"{lat:.5f},{lon:.5f},{uri}",
+                    })
+
+    if net_m in ("all", "spyserver") and not require_gps:
+        with contextlib.suppress(Exception):
+            raw_sp = _http_get_bytes("https://airspy.com/directory/status.json", timeout=15.0)
+            d_sp = json.loads(raw_sp.decode("utf-8", errors="replace"))
+            srvs = d_sp["servers"] if isinstance(d_sp, dict) and "servers" in d_sp else [v for v in d_sp.values() if isinstance(v, dict)]
+            for s in srvs:
+                if not s.get("online"):
+                    continue
+                free_c = int(s.get("maxClients", 0)) - int(s.get("currentClientCount", 99))
+                if free_c < 1 or not s.get("streamingHost"):
+                    continue
+                f_min = float(s.get("minimumFrequency", 0.0))
+                f_max = float(s.get("maximumFrequency", 2.0e9))
+                if not (f_min <= f_hz <= f_max):
+                    continue
+                if (not s.get("fullControlAllowed", False)) and abs(float(s.get("currentCenterFrequency", -1e12)) - f_hz) > 50_000.0:
+                    continue
+                loc = s.get("antennaLocation") or {}
+                if "lat" not in loc or "long" not in loc:
+                    continue
+                lat, lon = float(loc["lat"]), float(loc["long"])
+                if abs(lat) < 0.01 and abs(lon) < 0.01:
+                    continue
+                host, port = str(s["streamingHost"]), int(s.get("streamingPort", 5555))
+                uri = f"spyserver://{host}:{port}/{int(round(f_hz))}/{dur_s:.1f}"
+                pool_out.append({
+                    "net": "spyserver",
+                    "host": host,
+                    "port": port,
+                    "lat": lat,
+                    "lon": lon,
+                    "has_gps": False,
+                    "fixes_min": 0,
+                    "snr_db": 20,
+                    "free_slots": free_c,
+                    "uri": uri,
+                    "spec": f"{lat:.5f},{lon:.5f},{uri}",
+                })
+
+    # Rank GPSDO-disciplined high-SNR multi-slot nodes first so wave anchors sit at the front of the list
+    pool_out.sort(key=lambda x: (1 if x["has_gps"] else 0, min(3, x["free_slots"]), x["snr_db"], x["fixes_min"]), reverse=True)
+    if min_spacing_km > 0.0:
+        dedup: list[dict] = []
+        for c in pool_out:
+            if all(geodesic_distance_km(c["lat"], c["lon"], k["lat"], k["lon"]) >= min_spacing_km for k in dedup):
+                dedup.append(c)
+        pool_out = dedup
+    if int(max_stations) > 0:
+        pool_out = pool_out[: int(max_stations)]
+    return pool_out
+
+
+def deskew_unlocked_streams(records: list[dict]) -> list[dict]:
+    """Parasitically discipline crystal-drifting / buffer-jittered streams onto GPSDO-locked anchors via in-band carriers & HBT sferics."""
+    if len(records) < 2:
+        return records
+    anchors = [r for r in records if r.get("has_gps")]
+    unlocked = [r for r in records if not r.get("has_gps")]
+    if not unlocked or not anchors:
+        return records
+
+    anc_meta = []
+    for a in anchors:
+        iq_a = np.asarray(a["iq"], dtype=np.complex128)
+        fs_a = float(a["fs"])
+        n_a = len(iq_a)
+        fg_a = np.fft.fftshift(np.fft.fftfreq(n_a, 1.0 / fs_a))
+        sp_a = np.abs(np.fft.fftshift(np.fft.fft(iq_a * np.hanning(n_a)))) ** 2
+        med_a = float(np.median(sp_a)) + 1e-18
+        ac_m = np.abs(fg_a) >= 45.0
+        f_ref_a: float | None = None
+        if np.any(ac_m):
+            ac_idx = np.where(ac_m)[0]
+            ipk = int(ac_idx[int(np.argmax(sp_a[ac_idx]))])
+            if float(sp_a[ipk]) >= 15.0 * med_a and 0 < ipk < n_a - 1:
+                dlt = parabolic_peak_offset(math.log(float(sp_a[ipk - 1]) + 1e-18), math.log(float(sp_a[ipk]) + 1e-18), math.log(float(sp_a[ipk + 1]) + 1e-18))
+                f_ref_a = float(fg_a[ipk]) + dlt * (fs_a / float(n_a))
+        dec_e = max(1, int(round(fs_a / 1000.0)))
+        fs_e = fs_a / float(dec_e)
+        ne = n_a // dec_e
+        env_a = (np.abs(iq_a[: ne * dec_e]) ** 2).reshape(ne, dec_e).mean(axis=1)
+        env_a = (env_a - float(np.mean(env_a))) / (float(np.std(env_a)) + 1e-12)
+        anc_meta.append((a, f_ref_a, env_a, fs_e))
+
+    for u in unlocked:
+        dists = [geodesic_distance_km(u["lat"], u["lon"], am[0]["lat"], am[0]["lon"]) for am in anc_meta]
+        ia = int(np.argmin(dists))
+        anc_r, f_ref_a, env_a, fs_e = anc_meta[ia]
+        iq_u = np.asarray(u["iq"], dtype=np.complex128).copy()
+        fs_u = float(u["fs"])
+        fs_target = float(anc_r["fs"])
+        if fs_u >= 1.8 * fs_target:
+            dec_f = max(2, int(round(fs_u / fs_target)))
+            nd_u = len(iq_u) // dec_f
+            iq_u = iq_u[: nd_u * dec_f].reshape(nd_u, dec_f).mean(axis=1)
+            fs_u = fs_u / float(dec_f)
+        if abs(fs_u - fs_target) > 1e-3 and 0.75 <= (fs_u / fs_target) <= 1.35:
+            n_out = int(math.floor((len(iq_u) - 1) * (fs_target / fs_u)))
+            idx_f = (np.arange(n_out, dtype=np.float64) / fs_target) * fs_u
+            xi = np.arange(len(iq_u), dtype=np.float64)
+            iq_u = np.interp(idx_f, xi, np.real(iq_u)) + 1j * np.interp(idx_f, xi, np.imag(iq_u))
+            fs_u = fs_target
+        u["fs"] = fs_u
+
+        n_u = len(iq_u)
+        df_corr = 0.0
+        if f_ref_a is not None and n_u >= 256:
+            fg_u = np.fft.fftshift(np.fft.fftfreq(n_u, 1.0 / fs_u))
+            sp_u = np.abs(np.fft.fftshift(np.fft.fft(iq_u * np.hanning(n_u)))) ** 2
+            med_u = float(np.median(sp_u)) + 1e-18
+            win_m = np.abs(fg_u - f_ref_a) <= 85.0
+            if np.any(win_m):
+                w_idx = np.where(win_m)[0]
+                jpk = int(w_idx[int(np.argmax(sp_u[w_idx]))])
+                if float(sp_u[jpk]) >= 8.0 * med_u and 0 < jpk < n_u - 1:
+                    dlt_u = parabolic_peak_offset(math.log(float(sp_u[jpk - 1]) + 1e-18), math.log(float(sp_u[jpk]) + 1e-18), math.log(float(sp_u[jpk + 1]) + 1e-18))
+                    f_meas_u = float(fg_u[jpk]) + dlt_u * (fs_u / float(n_u))
+                    df_corr = f_meas_u - f_ref_a
+                    tv_u = np.arange(n_u, dtype=np.float64) / fs_u
+                    iq_u *= np.exp(-2j * math.pi * df_corr * tv_u)
+
+        dec_u = max(1, int(round(fs_u / fs_e)))
+        nu_e = len(iq_u) // dec_u
+        dt_corr = 0.0
+        if nu_e >= 64 and len(env_a) >= 64:
+            env_u = (np.abs(iq_u[: nu_e * dec_u]) ** 2).reshape(nu_e, dec_u).mean(axis=1)
+            env_u = (env_u - float(np.mean(env_u))) / (float(np.std(env_u)) + 1e-12)
+            n_c = min(len(env_a), len(env_u))
+            n_fft_e = 1 << int(math.ceil(math.log2(2 * n_c)))
+            max_lag = min(n_c // 2 - 2, int(round(0.85 * fs_e)))
+            if max_lag >= 4:
+                lag_s, snr_z = hbt_cross_correlate_delay(
+                    np.fft.rfft(env_a[:n_c], n=n_fft_e),
+                    np.fft.rfft(env_u[:n_c], n=n_fft_e),
+                    n_c,
+                    n_fft_e,
+                    max_lag,
+                    fs_e,
+                )
+                if snr_z >= 4.5:
+                    # lag_s > 0 means feature appears at larger sample index in u -> u started EARLIER by lag_s!
+                    u["t0"] = float(anc_r["t0"]) - lag_s
+                    u["has_utc"] = True
+                    dt_corr = float(anc_r["t0"]) - lag_s
+        u["iq"] = iq_u
+        u["deskew_hz"] = round(df_corr, 4)
+        u["deskewed_t0"] = round(dt_corr, 6) if dt_corr != 0.0 else None
+    return records
+
+
+def resolve_station_specs(args: argparse.Namespace, default_freq_hz: float, default_seconds: float = 8.0) -> list[str]:
+    """Merge explicit --stations, --stations-file, and --auto-global directory discovery (max_stations=0 uses all online nodes)."""
+    specs: list[str] = list(getattr(args, "stations", None) or [])
+    if getattr(args, "stations_file", None):
+        for ln in pathlib.Path(args.stations_file).read_text(encoding="utf-8-sig").splitlines():
+            s_ln = ln.strip()
+            if s_ln and not s_ln.startswith("#"):
+                specs.append(s_ln)
+    if getattr(args, "auto_global", False):
+        net_s = str(getattr(args, "network", "all"))
+        max_st = int(getattr(args, "max_stations", 0))
+        dur_s = float(getattr(args, "seconds", default_seconds))
+        min_sp = float(getattr(args, "min_spacing_km", 0.0))
+        disc = discover_global_receivers(default_freq_hz, seconds=dur_s, network=net_s, max_stations=max_st, min_spacing_km=min_sp)
+        specs.extend(d["spec"] for d in disc)
+    return specs
+
+
+def cmd_blind_harvest(args: argparse.Namespace) -> None:
+    """Harvest the maximum reachable global pool of KiwiSDR + SpyServer streams in bounded-concurrency waves with crystal deskewing."""
+    f_hz = float(args.freq_khz) * 1000.0 if getattr(args, "freq_khz", None) is not None else float(args.freq_mhz) * 1.0e6
+    dur_s = float(args.seconds)
+    max_par = max(2, int(args.max_parallel))
+    cands = discover_global_receivers(
+        f_hz,
+        seconds=dur_s,
+        network=str(args.network),
+        max_stations=int(args.max_stations),
+        min_spacing_km=float(args.min_spacing_km),
+        require_gps=bool(args.gps_only),
+    )
+    if not cands:
+        raise SystemExit(f"No reachable online public receivers found covering {f_hz / 1e3:.1f} kHz")
+
+    out_dir = pathlib.Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Keep up to 3 multi-slot GPSDO anchors across waves when harvesting more than max_parallel stations
+    anchors_pool = [c for c in cands if c["has_gps"] and c["free_slots"] >= 2][:3]
+    rest_pool = [c for c in cands if c not in anchors_pool]
+    waves: list[list[dict]] = []
+    if len(cands) <= max_par or not anchors_pool:
+        for i in range(0, len(cands), max_par):
+            waves.append(cands[i : i + max_par])
+    else:
+        step_w = max(1, max_par - len(anchors_pool))
+        for i in range(0, len(rest_pool), step_w):
+            waves.append(anchors_pool + rest_pool[i : i + step_w])
+
+    def _cap_cand(c: dict) -> dict | None:
+        try:
+            if c["net"] == "kiwi":
+                iq_v, fs_v, t0_v, gps_ok = capture_kiwisdr_iq(c["host"], c["port"], f_hz / 1000.0, dur_s, return_gps_flag=True)  # type: ignore[misc]
+                return {**c, "iq": iq_v.astype(np.complex128), "fs": float(fs_v), "t0": float(t0_v), "has_gps": bool(gps_ok), "has_utc": bool(gps_ok)}
+            iq_v, fs_v, t0_v, _ = load_iq_source(c["uri"], default_rate_hz=48_000.0)
+            return {**c, "iq": iq_v.astype(np.complex128), "fs": float(fs_v), "t0": float(t0_v), "has_gps": False, "has_utc": False}
+        except Exception:
+            return None
+
+    saved_specs: list[str] = []
+    manifest_nodes: list[dict] = []
+    seen_hosts: set[tuple[str, int]] = set()
+    for w_idx, w_cands in enumerate(waves):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_par, len(w_cands))) as pool:
+            got_w = [r for r in pool.map(_cap_cand, w_cands) if r is not None]
+        if not got_w:
+            continue
+        deskew_unlocked_streams(got_w)
+        # Align simultaneous wave onto overlapping UTC window when timestamps are available
+        utc_r = [r for r in got_w if r.get("has_utc")]
+        if len(utc_r) >= 2:
+            t0_arr = np.array([r["t0"] for r in utc_r])
+            t1_arr = np.array([r["t0"] + len(r["iq"]) / r["fs"] for r in utc_r])
+            tw0 = float(np.percentile(t0_arr, 80))
+            tw1 = float(np.percentile(t1_arr, 20))
+            if tw1 - tw0 >= 3.0:
+                for r in got_w:
+                    if r.get("has_utc") and r["t0"] <= tw0 and (r["t0"] + len(r["iq"]) / r["fs"]) >= tw1:
+                        i0 = max(0, int(round((tw0 - r["t0"]) * r["fs"])))
+                        nc = int(round((tw1 - tw0) * r["fs"]))
+                        r["iq"] = r["iq"][i0 : i0 + nc]
+                        r["t0"] = tw0
+        for r in got_w:
+            hk = (r["host"], int(r["port"]))
+            if hk in seen_hosts:
+                continue
+            seen_hosts.add(hk)
+            idx_n = len(saved_specs)
+            p_cf = out_dir / f"rx_{idx_n:04d}.cf32"
+            np.asarray(r["iq"], dtype=np.complex64).tofile(p_cf)
+            saved_specs.append(f"{r['lat']:.5f},{r['lon']:.5f},{p_cf}")
+            manifest_nodes.append({
+                "index": idx_n,
+                "wave": w_idx,
+                "net": r["net"],
+                "lat": r["lat"],
+                "lon": r["lon"],
+                "fs_hz": r["fs"],
+                "t0_utc": round(float(r["t0"]), 6),
+                "gps_locked": bool(r["has_gps"]),
+                "deskew_hz": r.get("deskew_hz", 0.0),
+                "samples": int(len(r["iq"])),
+                "file": p_cf.name,
+            })
+
+    st_txt = out_dir / "stations.txt"
+    st_txt.write_text("\n".join(saved_specs), encoding="utf-8")
+    mf_path = out_dir / "manifest.json"
+    summary = {
+        "mode": "GLOBAL_MAXIMUM_APERTURE_HARVEST",
+        "freq_hz": f_hz,
+        "discovered_online": len(cands),
+        "waves_executed": len(waves),
+        "stations_captured": len(saved_specs),
+        "baselines_unlocked": len(saved_specs) * (len(saved_specs) - 1) // 2,
+        "gps_disciplined_count": sum(1 for m in manifest_nodes if m["gps_locked"]),
+        "crystal_deskewed_count": sum(1 for m in manifest_nodes if not m["gps_locked"]),
+        "stations_file": str(st_txt),
+        "manifest_file": str(mf_path),
+    }
+    mf_path.write_text(json.dumps({**summary, "stations": manifest_nodes}, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2))
 
 
 def load_iq_source(src: str, default_rate_hz: float = 48_000.0) -> tuple[np.ndarray, float, float, float | None]:
@@ -3862,13 +4213,28 @@ def cmd_blind_array(args: argparse.Namespace) -> None:
     """Aggregate uncontrolled multi-station streams via HBT intensity interferometry (parallax sieve + TDOA)
     or multi-station differential Doppler (6-DOF state vector + mid-pass thruster maneuver detection).
     """
+    f_def_hz = (float(args.freq_mhz) * 1.0e6) if getattr(args, "freq_mhz", None) else 14_074_000.0
+    spec_list = resolve_station_specs(args, default_freq_hz=f_def_hz, default_seconds=8.0)
     if getattr(args, "satnogs_obs", None):
         meta = fetch_satnogs_observations([int(x) for x in args.satnogs_obs])
-        if not args.stations:
+        if not spec_list:
             print(json.dumps({"satnogs_observations": meta}, indent=2))
             return
 
-    stations = [_load_uncontrolled_station(s, default_rate_hz=float(args.rate_hz)) for s in args.stations]
+    max_par = max(1, int(getattr(args, "max_parallel", 28)))
+
+    def _safe_uncontrolled(sp_s: str) -> dict | None:
+        s_clean = sp_s.lstrip("\ufeff")
+        is_live = any(u in s_clean for u in ("kiwi://", "spyserver://", "http://", "https://"))
+        try:
+            return _load_uncontrolled_station(s_clean, default_rate_hz=float(args.rate_hz))
+        except Exception:
+            if is_live:
+                return None
+            raise
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_par, max(1, len(spec_list)))) as pool:
+        stations = [s for s in pool.map(_safe_uncontrolled, spec_list) if s is not None]
     if len(stations) < 3:
         raise SystemExit("blind-array requires at least 3 uncontrolled stations for wavefront parallax or 6-DOF state inversion")
 
@@ -5001,7 +5367,13 @@ def cmd_blind_cosmography(args: argparse.Namespace) -> None:
 
 def cmd_blind_tectonic(args: argparse.Namespace) -> None:
     """Strip global spherical Chapman solar weather across K >= 6 stations to isolate localized crustal/volcanic F2 anomalies."""
-    st_specs = list(args.stations)
+    st_specs = list(getattr(args, "stations", None) or [])
+    if getattr(args, "stations_file", None):
+        st_specs.extend(
+            ln.strip()
+            for ln in pathlib.Path(args.stations_file).read_text(encoding="utf-8-sig").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        )
     if len(st_specs) < 6:
         raise SystemExit("blind-tectonic requires at least 6 stations to separate localized crustal anomalies from global solar storms")
 
@@ -5250,22 +5622,40 @@ def cmd_blind_grid(args: argparse.Namespace) -> None:
     """Map-free continental power-grid synchrophasor: auto-detect 50/60 Hz comb across baseband or AM clutter,
     cluster synchronous interconnections via BFS, measure sub-mHz torque waves, and triangulate generator trips.
     """
-    st_specs = list(args.stations)
+    f_grid_rf = float(getattr(args, "freq_khz", 198.0)) * 1000.0
+    st_specs = resolve_station_specs(args, default_freq_hz=f_grid_rf, default_seconds=24.0)
     if len(st_specs) < 4:
         raise SystemExit("blind-grid requires at least 4 receiver streams to resolve interconnections and electromechanical waves")
 
-    grid_nodes = []
-    for sp in st_specs:
-        parts = sp.split(",", 2)
+    max_par_g = max(1, int(getattr(args, "max_parallel", 28)))
+
+    def _load_one_grid(sp: str) -> dict | None:
+        parts = sp.lstrip("\ufeff").split(",", 2)
         sla, slo, src_str = float(parts[0]), float(parts[1]), parts[2].strip()
-        if (not src_str.startswith(("kiwi://", "spyserver://", "http://", "https://"))) and pathlib.Path(src_str).suffix.lower() == ".json":
-            d_g = json.loads(pathlib.Path(src_str).read_text(encoding="utf-8"))
-            ts = np.asarray(d_g["t"], dtype=np.float64)
-            df = np.asarray(d_g["df_hz"], dtype=np.float64)
-            f_nom = float(d_g.get("f_nom_hz", 60.0))
-        else:
+        is_live = src_str.startswith(("kiwi://", "spyserver://", "http://", "https://"))
+        try:
+            if (not is_live) and pathlib.Path(src_str).suffix.lower() == ".json":
+                d_g = json.loads(pathlib.Path(src_str).read_text(encoding="utf-8-sig"))
+                return {"lat": sla, "lon": slo, "t": np.asarray(d_g["t"], dtype=np.float64), "df": np.asarray(d_g["df_hz"], dtype=np.float64), "f_nom": float(d_g.get("f_nom_hz", 60.0))}
             iq_g, fs, t0_g, _ = load_iq_source(src_str, default_rate_hz=float(args.rate_hz))
-            iq = iq_g.astype(np.complex128)
+            return {"lat": sla, "lon": slo, "iq": iq_g.astype(np.complex128), "fs": float(fs), "t0_g": float(t0_g)}
+        except Exception:
+            if is_live:
+                return None
+            raise
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_par_g, len(st_specs))) as pool:
+        raw_grid = [g for g in pool.map(_load_one_grid, st_specs) if g is not None]
+    if len(raw_grid) < 4:
+        raise SystemExit(f"blind-grid requires at least 4 reachable streams (got {len(raw_grid)} of {len(st_specs)})")
+
+    grid_nodes = []
+    for rg in raw_grid:
+        sla, slo = rg["lat"], rg["lon"]
+        if "df" in rg:
+            ts, df, f_nom = rg["t"], rg["df"], rg["f_nom"]
+        else:
+            iq, fs, t0_g = rg["iq"], rg["fs"], rg["t0_g"]
             # Evaluate both direct baseband Re(IQ) and HF/VHF AM-clutter envelope |IQ| - mean(|IQ|) without regional maps
             cand_sigs = [np.real(iq), np.abs(iq) - float(np.mean(np.abs(iq)))]
             n_pr = min(len(iq), int(12 * fs))
@@ -5883,12 +6273,9 @@ def cmd_blind_haloscope(args: argparse.Namespace) -> None:
         "ionospheric_fast_wave": fw_ion,
     }
 
-    specs: list[str] = list(getattr(args, "stations", None) or [])
-    if getattr(args, "stations_file", None):
-        for ln in pathlib.Path(args.stations_file).read_text(encoding="utf-8-sig").splitlines():
-            s_ln = ln.strip()
-            if s_ln and not s_ln.startswith("#"):
-                specs.append(s_ln)
+    def_fs = float(getattr(args, "rate_hz", 400.0))
+    f_center_hz = float(getattr(args, "freq_hz", 18_500.0))
+    specs = resolve_station_specs(args, default_freq_hz=f_center_hz, default_seconds=float(getattr(args, "seconds", 9.0)))
 
     if getattr(args, "slam_nodes", None):
         b_sl = io.StringIO()
@@ -5913,11 +6300,9 @@ def cmd_blind_haloscope(args: argparse.Namespace) -> None:
         return
 
     if len(specs) < 4:
-        raise SystemExit("blind-haloscope requires at least 4 station streams (scales to 500+ stations via --stations-file)")
+        raise SystemExit("blind-haloscope requires at least 4 station streams (scales to 900+ stations via --auto-global or --stations-file)")
 
-    def_fs = float(getattr(args, "rate_hz", 400.0))
-    f_center_hz = float(getattr(args, "freq_hz", 18_500.0))
-    max_par = max(1, min(32, int(getattr(args, "max_parallel", 24))))
+    max_par = max(2, int(getattr(args, "max_parallel", 28)))
 
     def _load_one_halo(sp_str: str) -> dict | None:
         parts = sp_str.lstrip("\ufeff").split(",", 2)
@@ -5926,6 +6311,13 @@ def cmd_blind_haloscope(args: argparse.Namespace) -> None:
         sla, slo, src = float(parts[0]), float(parts[1]), parts[2].strip()
         is_live_uri = src.startswith(("kiwi://", "spyserver://", "http://", "https://"))
         try:
+            if src.startswith("kiwi://"):
+                u_kw = urllib.parse.urlparse(src)
+                segs_kw = [x for x in u_kw.path.split("/") if x]
+                f_k = float(segs_kw[0]) if segs_kw else (f_center_hz / 1000.0)
+                d_s = float(segs_kw[1]) if len(segs_kw) > 1 else 9.0
+                iq_k, fs_k, t0_k, gps_ok = capture_kiwisdr_iq(u_kw.hostname or "localhost", u_kw.port or 8073, f_k, d_s, return_gps_flag=True)  # type: ignore[misc]
+                return {"lat": sla, "lon": slo, "iq": iq_k.astype(np.complex128), "fs": float(fs_k), "t0": float(t0_k), "has_gps": bool(gps_ok), "has_utc": bool(gps_ok), "f_hz": f_k * 1000.0}
             if (not is_live_uri) and pathlib.Path(src).suffix.lower() == ".json":
                 dj = json.loads(pathlib.Path(src).read_text(encoding="utf-8-sig"))
                 iq_v = np.asarray(dj["iq_real"], dtype=np.float64) + 1j * np.asarray(dj["iq_imag"], dtype=np.float64)
@@ -5935,19 +6327,35 @@ def cmd_blind_haloscope(args: argparse.Namespace) -> None:
                     "iq": iq_v,
                     "fs": float(dj.get("rate_hz", def_fs)),
                     "t0": float(dj.get("t0_utc", ts_now)),
+                    "has_gps": ("t0_utc" in dj),
                     "has_utc": ("t0_utc" in dj),
                     "f_hz": float(dj.get("freq_hz", f_center_hz)),
                 }
             iq_v, fs_v, t0_v, uri_mhz = load_iq_source(src, default_rate_hz=def_fs)
             f_v = float(uri_mhz) * 1.0e6 if uri_mhz is not None else f_center_hz
-            return {"lat": sla, "lon": slo, "iq": iq_v.astype(np.complex128), "fs": float(fs_v), "t0": float(t0_v), "has_utc": is_live_uri, "f_hz": f_v}
+            return {"lat": sla, "lon": slo, "iq": iq_v.astype(np.complex128), "fs": float(fs_v), "t0": float(t0_v), "has_gps": False, "has_utc": is_live_uri, "f_hz": f_v}
         except Exception:
             if is_live_uri:
                 return None
             raise
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_par, len(specs))) as pool:
-        st_list = [s for s in pool.map(_load_one_halo, specs) if s is not None]
+    has_any_live = any(any(u in s for u in ("kiwi://", "spyserver://", "http://", "https://")) for s in specs)
+    if has_any_live and len(specs) > max_par:
+        # Multi-wave live planetary capture: deskew crystal nodes against 3 GPSDO anchors in each simultaneous wave
+        anc_specs = specs[:3]
+        rest_specs = specs[3:]
+        step_w = max(1, max_par - len(anc_specs))
+        wave_lists = [anc_specs + rest_specs[i : i + step_w] for i in range(0, len(rest_specs), step_w)]
+    else:
+        wave_lists = [specs]
+
+    st_list: list[dict] = []
+    for w_sp in wave_lists:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_par, len(w_sp))) as pool:
+            w_got = [s for s in pool.map(_load_one_halo, w_sp) if s is not None]
+        if len(w_got) >= 2:
+            deskew_unlocked_streams(w_got)
+        st_list.extend(w_got)
     if len(st_list) < 4:
         raise SystemExit(f"blind-haloscope requires at least 4 reachable stations (got {len(st_list)} of {len(specs)})")
 
@@ -7359,6 +7767,30 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
             and 0.55 <= (float(res_hdm["kinetic_mixing_eps"]) / eps_true_hs) <= 1.65
         )
 
+        # 3m) deskew_unlocked_streams verification: lock free-running crystal receiver (+37.4 Hz LO error, +185 ms buffer lag) onto GPSDO anchor
+        fs_dk = 12_000.0
+        n_dk = int(fs_dk * 4.0)
+        tv_dk = np.arange(n_dk, dtype=np.float64) / fs_dk
+        sferic_tr = np.zeros(n_dk, dtype=np.float64)
+        for pk_d in (9500, 18400, 29100, 39200):
+            sferic_tr += 16.0 * np.exp(-0.5 * (((np.arange(n_dk) - pk_d) / 14.0) ** 2))
+        iq_anc = 8.0 * np.exp(1j * 2.0 * math.pi * 3996.2 * tv_dk) + sferic_tr * np.exp(1j * 2.0 * math.pi * 1120.0 * tv_dk) + 0.15 * (rng.normal(size=n_dk) + 1j * rng.normal(size=n_dk))
+        lag_true_s = 0.185
+        df_true_hz = 37.42
+        tv_sh = tv_dk - lag_true_s
+        sf_u = np.interp(tv_sh, tv_dk, sferic_tr, left=0.0, right=0.0)
+        iq_unl = (7.5 * np.exp(1j * (2.0 * math.pi * 3996.2 * tv_sh + 1.1)) + sf_u * np.exp(1j * 2.0 * math.pi * 1120.0 * tv_sh)) * np.exp(1j * 2.0 * math.pi * df_true_hz * tv_dk) + 0.15 * (rng.normal(size=n_dk) + 1j * rng.normal(size=n_dk))
+        recs_dk = [
+            {"lat": 51.50, "lon": -0.12, "iq": iq_anc, "fs": fs_dk, "t0": 1_704_350_000.0, "has_gps": True, "has_utc": True},
+            {"lat": 52.20, "lon": +0.12, "iq": iq_unl, "fs": fs_dk, "t0": 1_704_350_410.0, "has_gps": False, "has_utc": False},
+        ]
+        deskew_unlocked_streams(recs_dk)
+        ok_deskew = (
+            abs(float(recs_dk[1]["deskew_hz"]) - df_true_hz) <= 0.08
+            and abs(float(recs_dk[1]["t0"]) - (1_704_350_000.0 - lag_true_s)) <= 0.003
+        )
+        ok_haloscope = ok_haloscope and ok_deskew
+
     all_ok = (
         all_ok
         and ok_clock
@@ -7525,8 +7957,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_barr = sub.add_parser("blind-array", help="Aggregate uncontrolled public/remote radios via HBT parallax interferometry or 6-DOF FDOA.")
     p_barr.add_argument("--stations", nargs="*", default=[], help="Station specs 'lat,lon,path_or_uri' (.wav/.iq/.json, kiwi://, spyserver://, https://)")
+    p_barr.add_argument("--stations-file", default=None, help="Text file of 'lat,lon,path_or_uri' specs for multi-hundred-station runs")
+    p_barr.add_argument("--auto-global", action="store_true", help="Automatically discover and ingest all online open KiwiSDR/SpyServer nodes")
+    p_barr.add_argument("--max-stations", type=int, default=0, help="Station cap for --auto-global (0 = all reachable online stations)")
+    p_barr.add_argument("--max-parallel", type=int, default=28, help="Concurrent capture threads (default: 28)")
     p_barr.add_argument("--satnogs-obs", nargs="*", type=int, default=None, help="Optional public SatNOGS observation IDs to inspect")
-    p_barr.add_argument("--freq-mhz", type=float, default=None, help="Nominal carrier frequency in MHz for FDOA")
+    p_barr.add_argument("--freq-mhz", type=float, default=None, help="Nominal carrier frequency in MHz")
     p_barr.add_argument("--rate-hz", type=int, default=48_000, help="Default sample rate for raw headerless IQ files")
     p_barr.set_defaults(func=cmd_blind_array)
 
@@ -7564,7 +8000,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bcos.set_defaults(func=cmd_blind_cosmography)
 
     p_btec = sub.add_parser("blind-tectonic", help="Strip global Chapman solar weather across 6+ stations to isolate localized crustal F2 anomalies.")
-    p_btec.add_argument("--stations", nargs="+", required=True, help="6+ 'lat,lon,epochs.json' station specs")
+    p_btec.add_argument("--stations", nargs="*", default=[], help="6+ 'lat,lon,epochs.json' station specs")
+    p_btec.add_argument("--stations-file", default=None, help="Text file of 'lat,lon,epochs.json' specs for hundred-station runs")
     p_btec.set_defaults(func=cmd_blind_tectonic)
 
     p_bspr = sub.add_parser("blind-sprites", help="Locate oceanic Gigantic Jets & Red Sprites via sferic TDOA and Early/Fast skywave corridors.")
@@ -7573,13 +8010,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_bspr.set_defaults(func=cmd_blind_sprites)
 
     p_bgrd = sub.add_parser("blind-grid", help="Map-free continental power-grid synchrophasor, island clusterer, and generator-trip locator.")
-    p_bgrd.add_argument("--stations", nargs="+", required=True, help="4+ 'lat,lon,iq_or_json' specs")
+    p_bgrd.add_argument("--stations", nargs="*", default=[], help="4+ 'lat,lon,iq_or_json' specs")
+    p_bgrd.add_argument("--stations-file", default=None, help="Text file of 'lat,lon,iq_or_uri' specs for multi-hundred-station runs")
+    p_bgrd.add_argument("--auto-global", action="store_true", help="Automatically harvest all online KiwiSDR/SpyServer streams")
+    p_bgrd.add_argument("--freq-khz", type=float, default=198.0, help="Target RF frequency in kHz for --auto-global AM-clutter grid extraction")
+    p_bgrd.add_argument("--max-stations", type=int, default=0, help="Station cap for --auto-global (0 = all reachable online stations)")
+    p_bgrd.add_argument("--max-parallel", type=int, default=28, help="Concurrent capture threads (default: 28)")
     p_bgrd.add_argument("--rate-hz", type=int, default=48_000, help="Default sample rate in Hz for headerless IQ streams")
     p_bgrd.set_defaults(func=cmd_blind_grid)
 
     p_bhal = sub.add_parser("blind-haloscope", help="Planetary-scale ultralight dark-photon & axion haloscope across 3D Chapman cavity modes and N-station streams.")
     p_bhal.add_argument("--stations", nargs="*", default=[], help="Station specs 'lat,lon,path_or_uri' (.cf32/.wav/.json, kiwi://, spyserver://, https://)")
-    p_bhal.add_argument("--stations-file", default=None, help="Text file of 'lat,lon,path_or_uri' lines for 100-800+ station haloscope runs")
+    p_bhal.add_argument("--stations-file", default=None, help="Text file of 'lat,lon,path_or_uri' lines for 100-900+ station haloscope runs")
+    p_bhal.add_argument("--auto-global", action="store_true", help="Automatically discover and ingest all online open KiwiSDR & SpyServer receivers")
+    p_bhal.add_argument("--network", default="all", choices=["all", "kiwi", "spyserver"], help="Public network pool for --auto-global")
+    p_bhal.add_argument("--max-stations", type=int, default=0, help="Station cap for --auto-global (0 = maximum reachable online pool)")
+    p_bhal.add_argument("--min-spacing-km", type=float, default=0.0, help="Minimum inter-station spacing in km (0 = keep all antennas)")
+    p_bhal.add_argument("--seconds", type=float, default=9.0, help="Capture duration in seconds per wave for --auto-global")
     p_bhal.add_argument("--slam-nodes", nargs="*", default=None, help="Optional anonymous zero-coordinate station JSONs assimilated via blind-slam")
     p_bhal.add_argument("--modes-only", action="store_true", help="Solve 3D spherical-shell Chapman cavity & Alfvén fast-wave haloscope eigenmodes only")
     p_bhal.add_argument("--freq-hz", type=float, default=18_500.0, help="Nominal passband center frequency in Hz (default: 18500.0)")
@@ -7589,8 +8036,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_bhal.add_argument("--nfft", type=int, default=0, help="Optional explicit FFT length per coherence block")
     p_bhal.add_argument("--cells", type=int, default=20, help="Radial cells for 3D spherical-shell curl-curl solver")
     p_bhal.add_argument("--l-max", type=int, default=3, help="Maximum spherical-harmonic degree for 3D cavity solver")
-    p_bhal.add_argument("--max-parallel", type=int, default=24, help="Maximum concurrent network stream connections (default: 24)")
+    p_bhal.add_argument("--max-parallel", type=int, default=28, help="Maximum concurrent network stream connections (default: 28)")
     p_bhal.set_defaults(func=cmd_blind_haloscope)
+
+    p_bhar = sub.add_parser("blind-harvest", help="Harvest the maximum global pool of online KiwiSDR + SpyServer IQ streams with automatic crystal deskewing.")
+    p_bhar.add_argument("--out-dir", required=True, help="Output directory for synchronized .cf32 streams, stations.txt, and manifest.json")
+    p_bhar.add_argument("--freq-khz", type=float, default=20.0, help="Center frequency in kHz (for LF/HF KiwiSDR + SpyServer)")
+    p_bhar.add_argument("--freq-mhz", type=float, default=None, help="Alternative center frequency in MHz (overrides --freq-khz when set)")
+    p_bhar.add_argument("--seconds", type=float, default=8.0, help="Capture seconds per wave")
+    p_bhar.add_argument("--network", default="all", choices=["all", "kiwi", "spyserver"], help="Public directory pool to harvest")
+    p_bhar.add_argument("--max-stations", type=int, default=0, help="Station cap (0 = harvest every reachable open receiver worldwide)")
+    p_bhar.add_argument("--min-spacing-km", type=float, default=0.0, help="Optional minimum geodesic spacing in km")
+    p_bhar.add_argument("--gps-only", action="store_true", help="Restrict to hardware GPSDO-disciplined receivers only")
+    p_bhar.add_argument("--max-parallel", type=int, default=28, help="Concurrent sockets per wave (default: 28)")
+    p_bhar.set_defaults(func=cmd_blind_harvest)
 
     p_tl = sub.add_parser("tle-locate", help="Blind whole-Earth two-pass Doppler geolocation against an offline TLE catalog.")
     p_tl.add_argument("pass1")
