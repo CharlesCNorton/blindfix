@@ -1,6 +1,6 @@
 # blindfix
 
-`blindfix.py` is a single-file Python instrument for almanac-free, geographic-data-free, zero-bit terrestrial geolocation, sky-noise tomography, blackout UTC clock recovery, signal-origin classification, orbital gravimetry, and 1,420.4058 MHz neutral hydrogen radiometry. Every constant in the source is a universal physical or astronomical parameter — $(c, GM_\oplus, \Omega_\oplus)$, WGS84 $(a, f, J_2, J_3)$, J2000 solar and Galactic elements, thermospheric EUV/F2 scale heights (`160 / 290 / 55 km`), and the 21 cm hyperfine rest frequency — with zero satellite almanacs, zero decoded packet bits, and zero political, coastal, grid, or broadcast maps. Input accepts any generic IQ or stereo `.wav` receiver via `BLINDFIX_IQ_CMD` (`cu8`, `cs8`, `cs16`, `cf32`, `wav`) or `rtl_sdr` by default.
+`blindfix.py` is a single-file Python instrument for almanac-free, geographic-data-free, zero-bit terrestrial geolocation, sky-noise tomography, blackout UTC clock recovery, signal-origin classification, planetary remote sensing, and 1,420.4058 MHz neutral hydrogen radiometry. Every constant in the source is a universal physical or astronomical parameter — $(c, GM_\oplus, \Omega_\oplus)$, WGS84 $(a, f, J_2, J_3)$, J2000 solar and Galactic elements, thermospheric EUV/F2 scale heights (`160 / 290 / 55 km`), and the 21 cm hyperfine rest frequency $\nu_{\mathrm{HI}}$ — with zero satellite almanacs, zero decoded packet bits, and zero political, coastal, electrical-grid, or broadcast maps. Input accepts any generic IQ or stereo `.wav` receiver via `BLINDFIX_IQ_CMD` (`cu8`, `cs8`, `cs16`, `cf32`, `wav`) or `rtl_sdr` by default.
 
 At its baseline tier (`--no-satellites --natural-only`), whole-Earth `(lat, lon)` and hemisphere are solved with zero spacecraft, zero crystal calibration, and zero manmade signals by fusing three natural observables: `24.8–35.5 MHz` (or `2–36 MHz`) skywave cutoffs inverted against the 24-hour spherical Chapman photoionization–recombination ODE, `49 / 408 / 446.5 MHz` Dicke-ratio Galactic synchrotron drift scans matched against a 320-point Fibonacci-sphere upper-hemisphere Milky Way model, and `50.3 MHz` meteor-scatter pings evaluated against the horizon-occulted elevation of Earth's ecliptic orbital apex $(\sin^2\delta_\odot + \sin^2\delta_{\mathrm{apex}} = \sin^2\varepsilon > 0)$. Optional orbital tiers extract zero-bit L-band and `137.5 / 436.75 MHz` sun-synchronous Doppler tracks via seventh-order Huber–RANSAC FDMA ratio folding $\rho_k = f_k(t)/f_0(t)$ and solve coplanar passes via closed-form 3D Euclidean chords and Golub–Pereyra variable projection:
 
@@ -8,11 +8,13 @@ $$
 \cos\phi = \frac{\lVert \hat{\mathbf{q}}_j - \hat{\mathbf{q}}_i \rVert}{2\sin\left(\frac{1}{2}\Omega_{\mathrm{eff}}(t_j - t_i)\right)}, \qquad \hat{\mathbf{z}}_{\mathrm{spin}} = \pm\frac{(\hat{\mathbf{q}}_1 - \hat{\mathbf{q}}_0) \times (\hat{\mathbf{q}}_2 - \hat{\mathbf{q}}_0)}{\lVert (\hat{\mathbf{q}}_1 - \hat{\mathbf{q}}_0) \times (\hat{\mathbf{q}}_2 - \hat{\mathbf{q}}_0) \rVert}, \qquad \cos i = (\hat{\mathbf{z}}_{\mathrm{spin}})_z
 $$
 
-Multi-plane campaigns jointly solve $(h, i, N)$ with station-keeping marginalization and pear-shaped Earth $J_3$ frozen-perigee hemisphere breaking, using `--no-pilot` (receiver pre-warming plus 52 s Newton-cooling exponential projection), `hi-pilot` (`1,420.4058 MHz` Galactic hydrogen calibration), or `--allow-tx` (Flipper Zero `0483:5740` L-band harmonic pilot). At a calibrated station, `blind-clock` recovers absolute UTC across a `±12 h` blackout and `blind-origin` classifies and locates unknown orbital, airborne, sidereal, stationary, or over-the-horizon shortwave skywave emitters. Across uncontrolled public or remote receivers (`kiwi://` WebSocket IQ, `spyserver://` TCP IQ, SatNOGS observations, or `.wav`/`.iq` recordings), `blind-array` performs unlocked Hanbury Brown–Twiss intensity interferometry—separating extrasolar plane waves from curved terrestrial, LEO, GEO, and cislunar wavefronts—and 6-DOF multi-station FDOA state and thruster-burn (`\Delta v`) estimation, while `blind-audit` flags spoofed station coordinates or tampered clocks and `blind-sense` measures coastal HF Bragg ocean currents $(\pm\sqrt{g f / \pi c})$ and concentric ionospheric N-wave shockwaves.
+Multi-plane campaigns jointly solve $(h, i, N)$ with station-keeping marginalization and pear-shaped Earth $J_3$ frozen-perigee hemisphere breaking, using `--no-pilot` (receiver pre-warming plus 52 s Newton-cooling exponential projection), `hi-pilot` (`1,420.4058 MHz` Galactic hydrogen calibration), or `--allow-tx` (Flipper Zero `0483:5740` L-band harmonic pilot). At a calibrated station, `blind-clock` recovers absolute UTC across a `±12 h` blackout and `blind-origin` classifies and locates unknown orbital, airborne, sidereal, stationary, or over-the-horizon shortwave skywave emitters. When even planetary constants are withheld, `blind-cosmography` reconstructs an unknown world's sidereal day, solar day, orbital year, radius $R_p$, mass $GM_p$, surface gravity $g$, oblateness $J_2$, pear asymmetry $J_3$, axial obliquity $\varepsilon$, star distance, and stellar mass $GM_\star$ starting from $(c, \nu_{\mathrm{HI}})$ alone.
+
+Across uncontrolled public or remote receivers (`kiwi://` WebSocket IQ, `spyserver://` TCP IQ, SatNOGS observations, or `.wav`/`.iq` recordings), `blind-array` performs unlocked Hanbury Brown–Twiss intensity interferometry — separating extrasolar plane waves from curved terrestrial, LEO, GEO, and cislunar wavefronts — and 6-DOF multi-station FDOA state and thruster-burn $(\Delta v)$ estimation, while `blind-slam` assimilates anonymous, zero-coordinate, clock-skewed receivers by seeding each node from the sky via `blind-coldstart` and executing joint receiver–emitter bundle adjustment with closed-form clock projection. Passive planetary sensing subcommands audit spoofed receiver coordinates and tampered clocks (`blind-audit`), measure coastal HF Bragg ocean currents $(\pm\sqrt{g f / \pi c})$, dayside solar X-ray flare D-region fadeouts, and concentric ionospheric N-wave shockwaves (`blind-sense`), strip global Chapman solar storms to isolate localized crustal F2 anomalies (`blind-tectonic`), locate oceanic Gigantic Jets and Red Sprites via waveguide sferic TDOA and Early/Fast skywave corridors (`blind-sprites`), and track continental `50 / 60 Hz` power-grid electromechanical twist waves and generator-trip wavefronts without grid maps (`blind-grid`).
 
 ## Setup and Verification
 
-Requires Python 3.10+ and `numpy` (`scipy` optional; `pyserial` optional for `--allow-tx`). Hardware-free verification runs via `selftest`.
+Requires Python 3.10+ and `numpy` (`scipy` optional; `pyserial` optional for `--allow-tx`). Hardware-free verification across all navigation, interferometry, SLAM, planetary sensing, and Tabula Rasa cosmography solvers runs via `selftest`.
 
 ```bash
 pip install -r requirements.txt
@@ -23,15 +25,20 @@ python blindfix.py selftest
 
 | Subcommand | Function |
 |---|---|
-| `selftest` | Run hardware-free verification across satellite-free sky navigation, crystal-free Doppler, blackout UTC recovery, signal-origin localization, and orbital gravimetry. |
+| `selftest` | Run hardware-free verification across sky navigation, crystal-free Doppler, UTC recovery, HBT interferometry, zero-anchor SLAM, planetary sensing, and alien cosmography. |
 | `blind-coldstart` | Solve whole-Earth `(lat, lon)` from natural sky observables (`--no-satellites --natural-only`) or multi-plane orbital passes (`--no-pilot` optional). |
 | `coldstart-campaign` | Run an unattended multi-hour or 24-hour sky-noise, ionospheric, and optional LEO Doppler campaign (`--out-dir`, `--no-satellites`). |
 | `coldstart-survey` | Record bracketed F2 skywave, `50.3 MHz` meteor, and `49 / 408 / 446.5 MHz` Galactic epochs plus an optional LEO pass. |
 | `blind-clock` | Recover absolute UTC clock offset and ISO-8601 timestamp at a known `(--lat, --lon)` during a GPS/NTP blackout. |
 | `blind-origin` | Classify and geolocate an unknown orbital, airborne, sidereal, stationary, or OTH HF skywave emitter from JSON or raw IQ/WAV at `(--lat, --lon)`. |
 | `blind-array` | Aggregate uncontrolled public/remote receivers (`kiwi://`, `spyserver://`, `.wav`, `.iq`, `--satnogs-obs`) via HBT wavefront-parallax interferometry or 6-DOF FDOA with thruster-burn detection. |
+| `blind-slam` | Assimilate 4+ anonymous, zero-coordinate, clock-skewed receivers (`--nodes`) via autonomous sky seeding and joint receiver–emitter bundle adjustment. |
+| `blind-cosmography` | Reconstruct an unknown planet's spin, radius, mass, gravity, $J_2 / J_3$, obliquity, orbit, and host star mass from $(c, \nu_{\mathrm{HI}})$ alone. |
 | `blind-audit` | Audit an untrusted receiver's self-reported `(--claimed-lat, --claimed-lon)` and UTC clock against physical sky observables. |
-| `blind-sense` | Measure coastal HF Bragg ocean surface currents and wave state (`--iq-file`) or triangulate concentric ionospheric N-wave shockwaves (`--shock-stations`). |
+| `blind-sense` | Measure coastal HF Bragg ocean currents (`--iq-file`), dayside solar X-ray flares (`--flare-stations`), or ionospheric N-wave shockwaves (`--shock-stations`). |
+| `blind-tectonic` | Strip global Chapman solar weather across 6+ stations (`--stations`) to isolate localized crustal or volcanic F2 anomalies. |
+| `blind-sprites` | Locate oceanic Gigantic Jets and Red Sprites (`--paths`) combining waveguide sferic TDOA with Early/Fast perturbed skywave corridors. |
+| `blind-grid` | Auto-detect `50 / 60 Hz` combs, cluster synchronous AC interconnections, measure `0.12–0.85 Hz` torque twist waves, and triangulate generator trips (`--stations`). |
 | `hi-pilot` / `pilot` | Measure receiver `ppm` off Galactic `1,420.4058 MHz` hydrogen (`hi-pilot`) or a Flipper sub-GHz harmonic (`pilot --allow-tx`). |
 | `leo-arc` / `fit-orbit` | Capture segmented L-band carrier bursts (`leo-arc`) and invert for spherical/oblate altitude and planetary `GM` (`fit-orbit`). |
 | `tle-locate` / `ephem` | Benchmark two-pass geolocation against an offline `--tle` file (`tle-locate`) or print zenith J2000/Galactic coordinates and LSR velocity (`ephem`). |
@@ -44,21 +51,17 @@ python blindfix.py selftest
 python blindfix.py coldstart-campaign --out-dir sky_run --hours 24 --no-satellites --natural-only
 python blindfix.py blind-coldstart --survey-json sky_run/hf_diurnal.json --no-satellites --natural-only
 
-# Crystal-free (--no-pilot) or sky-calibrated (hi-pilot) orbital cold-start and gravimetry
-python blindfix.py hi-pilot --cycles 12
-python blindfix.py coldstart-survey --segments 3 --seg-seconds 45 --out survey1.json
-python blindfix.py coldstart-survey --segments 3 --seg-seconds 45 --out survey2.json
-python blindfix.py blind-coldstart --survey-json survey2.json --passes survey1.json --no-pilot
-python blindfix.py fit-orbit survey2.json --lat 48.14 --no-pilot
+# Location-blind parasitic Radio SLAM (zero coordinates, untrusted clocks) & Tabula Rasa cosmography
+python blindfix.py blind-slam --nodes rx0.json rx1.json rx2.json rx3.json rx4.json
+python blindfix.py blind-cosmography unknown_world_archive.json
 
-# Blackout UTC clock recovery and single-station unknown signal origin localization
-python blindfix.py blind-clock --survey-json sky_run/hf_diurnal.json --lat 39.74 --lon -104.99
-python blindfix.py blind-origin survey1.json --lat 48.14 --lon 11.58 --no-pilot
-
-# Uncontrolled multi-station HBT parallax interferometry, spoof auditing, and Bragg ocean sensing
+# Uncontrolled HBT parallax interferometry, ocean/flare/shockwave sensing, sprites, tectonic, and grid
 python blindfix.py blind-array --stations 38.43,-79.84,kiwi://host1:8073/14074/8 53.23,-2.30,kiwi://host2:8073/14074/8 18.34,-66.75,rx3.wav
-python blindfix.py blind-audit --survey-json sky_run/hf_diurnal.json --claimed-lat 39.74 --claimed-lon -104.99 --no-satellites
 python blindfix.py blind-sense --iq-file coastal_14mhz.wav --freq-mhz 14.0
+python blindfix.py blind-sense --flare-stations -8.05,-34.88,fl0.json 14.72,-17.46,fl1.json 28.46,-16.25,fl2.json 38.72,-9.14,fl3.json
+python blindfix.py blind-tectonic --stations 35.68,139.69,s0.json 36.20,138.25,s1.json 35.18,136.91,s2.json 38.27,140.87,s3.json 43.06,141.35,s4.json 33.59,130.40,s5.json
+python blindfix.py blind-sprites --paths 40.68,-74.04,38.72,-9.14,p0.json 25.76,-80.19,14.72,-17.46,p1.json 18.47,-66.11,28.46,-16.25,p2.json
+python blindfix.py blind-grid --stations 33.75,-84.39,g0.cf32 39.95,-75.17,g1.cf32 41.88,-87.63,g2.cf32 29.76,-95.37,g3.cf32 --rate-hz 400
 ```
 
 ## Operational Privacy
