@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
 """blindfix.py -- Almanac-free, geographic-data-free, zero-bit terrestrial geolocation,
-orbital Doppler gravimetry, and 1,420.4058 MHz 21 cm neutral hydrogen radiometry
-using a stock RTL-SDR and optional Flipper Zero.
+sky-noise tomography, orbital Doppler gravimetry, and 1,420.4058 MHz neutral hydrogen
+radiometry from raw radio envelopes and natural celestial emissions.
+
+Supports pure satellite-free, crystal-independent sky navigation (--no-satellites --natural-only)
+on any generic IQ/audio receiver, crystal-free orbital Doppler (--no-pilot), 21 cm Galactic
+hydrogen sky frequency calibration (hi-pilot), and optional Flipper Zero harmonic standards.
 
 Commands:
     python blindfix.py selftest
+    python blindfix.py blind-coldstart --survey-json survey.json --no-satellites --natural-only
+    python blindfix.py blind-coldstart --survey-json survey.json --passes pass1.json pass2.json [--no-pilot]
+    python blindfix.py coldstart-campaign --out-dir campaign_dir --hours 24 [--no-satellites]
+    python blindfix.py hi-pilot [--lat <deg> --lon <deg>] --cycles 12
     python blindfix.py pilot --allow-tx
-    python blindfix.py leo-arc --segments 3 --seg-seconds 45 --allow-tx --out pass1.json
-    python blindfix.py fit-orbit pass1.json --lat <deg>
-    python blindfix.py coldstart-survey --segments 3 --seg-seconds 45 --allow-tx --out survey.json
-    python blindfix.py blind-coldstart --survey-json survey.json --passes pass1.json pass2.json
+    python blindfix.py leo-arc --segments 3 --seg-seconds 45 [--allow-tx] --out pass1.json
+    python blindfix.py fit-orbit pass1.json --lat <deg> [--no-pilot]
+    python blindfix.py coldstart-survey --segments 3 --seg-seconds 45 [--no-satellites] --out survey.json
     python blindfix.py tle-locate pass1.json pass2.json --tle catalog.tle
     python blindfix.py ephem --lat <deg> --lon <deg>
-    python blindfix.py hi-folded --lat <deg> --lon <deg> --cycles 10 --allow-tx
-    python blindfix.py hi-ref --lat <deg> --lon <deg> --out on.npz --allow-tx
+    python blindfix.py hi-folded --lat <deg> --lon <deg> --cycles 10
+    python blindfix.py hi-ref --lat <deg> --lon <deg> --out on.npz
     python blindfix.py hi-diff --on on.npz --off off.npz
 
-Self-contained single-file implementation requiring Python 3.10+, numpy (scipy optional;
-pyserial optional when --allow-tx drives a Flipper Zero on USB 0483:5740), and rtl_sdr.
-Contains zero satellite almanacs, zero decoded packet bits, and zero embedded geographic,
-political, electrical-grid, or broadcast-allocation tables.
+Self-contained single-file implementation requiring Python 3.10+ and numpy (scipy optional;
+pyserial optional when --allow-tx drives a Flipper Zero; accepts generic BLINDFIX_IQ_CMD
+receivers or rtl_sdr). Contains zero satellite almanacs, zero decoded packet bits, and zero
+embedded geographic, political, electrical-grid, or broadcast-allocation tables.
 """
 from __future__ import annotations
 
@@ -31,11 +38,17 @@ import json
 import math
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import wave
+
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
 
 import numpy as np
 
@@ -226,30 +239,79 @@ class FlipperCLI:
             pass
 
 
-def capture_iq(freq_hz: int, rate_hz: int, gain_db: float, seconds: float, tag: str = "cap") -> tuple[np.ndarray, float]:
-    rtl = find_rtl_sdr()
-    nsamp = int(round(rate_hz * seconds))
-    with tempfile.TemporaryDirectory(prefix="bf_iq_") as tmpdir:
-        iq_path = pathlib.Path(tmpdir) / f"{tag}.iq"
-        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        p = subprocess.run(
-            [rtl, "-d", "0", "-f", str(int(freq_hz)), "-s", str(int(rate_hz)), "-g", f"{gain_db:.1f}", "-n", str(nsamp), str(iq_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=seconds + 30.0,
-            check=False,
-            creationflags=no_win,
-        )
-        t1 = time.time()
-        if not iq_path.is_file() or iq_path.stat().st_size < 8192:
-            err = (p.stderr or b"").decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"rtl_sdr capture failed ({tag}, rc={p.returncode}): {err}")
+def load_iq_samples(iq_path: pathlib.Path, fmt: str = "") -> np.ndarray:
+    """Decode raw IQ or stereo WAV captures from any generic radio front end (cu8, cs8, cs16, cf32, wav)."""
+    fmt_c = fmt.strip().lower()
+    if fmt_c == "wav" or iq_path.suffix.lower() == ".wav":
+        with wave.open(str(iq_path), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            nf = wf.getnframes()
+            buf = wf.readframes(nf)
+        if sw == 1:
+            arr = np.frombuffer(buf, dtype=np.uint8).astype(np.float32) - 128.0
+        elif sw == 2:
+            arr = np.frombuffer(buf, dtype=np.int16).astype(np.float32)
+        else:
+            arr = np.frombuffer(buf, dtype=np.int32).astype(np.float32)
+        if nch >= 2:
+            arr = arr.reshape(-1, nch)
+            iq = arr[:, 0] + 1j * arr[:, 1]
+        else:
+            iq = arr.astype(np.complex64)
+    elif fmt_c == "cf32" or iq_path.suffix.lower() in (".cf32", ".fc32", ".cfile"):
+        iq = np.fromfile(iq_path, dtype=np.complex64).copy()
+    elif fmt_c == "cs16" or iq_path.suffix.lower() in (".cs16", ".sc16", ".s16"):
+        raw16 = np.fromfile(iq_path, dtype=np.int16).astype(np.float32)
+        iq = raw16[0::2] + 1j * raw16[1::2]
+    elif fmt_c == "cs8" or iq_path.suffix.lower() in (".cs8", ".sc8", ".s8"):
+        raw8 = np.fromfile(iq_path, dtype=np.int8).astype(np.float32)
+        iq = raw8[0::2] + 1j * raw8[1::2]
+    else:
         raw = np.fromfile(iq_path, dtype=np.uint8)
-    t_start = t1 - (len(raw) / 2.0) / rate_hz
-    if raw.size > 65536:
-        t_start += 32768.0 / rate_hz
-        raw = raw[65536:]
-    iq = (raw[0::2].astype(np.float32) - 127.5) + 1j * (raw[1::2].astype(np.float32) - 127.5)
+        iq = (raw[0::2].astype(np.float32) - 127.5) + 1j * (raw[1::2].astype(np.float32) - 127.5)
+    return iq
+
+
+def capture_iq(freq_hz: int, rate_hz: int, gain_db: float, seconds: float, tag: str = "cap") -> tuple[np.ndarray, float]:
+    nsamp = int(round(rate_hz * seconds))
+    custom_cmd = os.environ.get("BLINDFIX_IQ_CMD", "").strip()
+    custom_fmt = os.environ.get("BLINDFIX_IQ_FMT", "").strip()
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    with tempfile.TemporaryDirectory(prefix="bf_iq_") as tmpdir:
+        ext = ".wav" if custom_fmt.lower() == "wav" else ".iq"
+        iq_path = pathlib.Path(tmpdir) / f"{tag}{ext}"
+        if custom_cmd:
+            cmd_str = custom_cmd.format(
+                freq_hz=int(freq_hz),
+                freq_mhz=f"{freq_hz / 1e6:.6f}",
+                rate_hz=int(rate_hz),
+                gain_db=f"{gain_db:.1f}",
+                seconds=f"{seconds:.3f}",
+                nsamp=nsamp,
+                out_path=str(iq_path),
+            )
+            argv = shlex.split(cmd_str, posix=(os.name != "nt"))
+            p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=seconds + 30.0, check=False, creationflags=no_win)
+        else:
+            rtl = find_rtl_sdr()
+            p = subprocess.run(
+                [rtl, "-d", "0", "-f", str(int(freq_hz)), "-s", str(int(rate_hz)), "-g", f"{gain_db:.1f}", "-n", str(nsamp), str(iq_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=seconds + 30.0,
+                check=False,
+                creationflags=no_win,
+            )
+        t1 = time.time()
+        if not iq_path.is_file() or iq_path.stat().st_size < 4096:
+            err = (p.stderr or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"IQ capture failed ({tag}, rc={p.returncode}): {err}")
+        iq = load_iq_samples(iq_path, custom_fmt)
+    t_start = t1 - len(iq) / float(rate_hz)
+    if len(iq) > 32768:
+        t_start += 32768.0 / float(rate_hz)
+        iq = iq[32768:]
     iq -= np.mean(iq)
     return iq, t_start
 
@@ -332,8 +394,6 @@ def with_pilot_session(allow_tx: bool, fixed_ppm: float | None, port: str | None
                 return fn(fz, sub_info)
             finally:
                 fz.remove(sub_path)
-    if fixed_ppm is None:
-        raise SystemExit("Pass --allow-tx for live Flipper crystal calibration or --ppm <val> for passive mode")
     return fn(None, ("", 0, 0))
 
 
@@ -834,10 +894,18 @@ def _normalize_burst_channels(bursts: list[dict], pilots: list[dict] | None) -> 
     return pts, f_ref
 
 
-def fit_tracks_and_invert_orbit(bursts: list[dict], lat_deg: float, pilots: list[dict] | None = None) -> dict:
+def fit_tracks_and_invert_orbit(
+    bursts: list[dict],
+    lat_deg: float,
+    pilots: list[dict] | None = None,
+    ignore_pilots: bool = False,
+) -> dict:
     if not bursts:
         return {"tracks": []}
-    pts, f_ref = _normalize_burst_channels(bursts, pilots)
+    eff_pilots = None if ignore_pilots else pilots
+    if ignore_pilots:
+        bursts = [{k: v for k, v in b.items() if k != "f_corr_hz"} for b in bursts]
+    pts, f_ref = _normalize_burst_channels(bursts, eff_pilots)
     if len(pts) < 5:
         return {"tracks": []}
 
@@ -979,43 +1047,50 @@ def fit_tracks_and_invert_orbit(bursts: list[dict], lat_deg: float, pilots: list
     return {"tracks": tracks_out}
 
 
-def _extract_dominant_track_from_file(json_path: str) -> tuple[np.ndarray, np.ndarray, float]:
+def _extract_dominant_track_from_file(json_path: str, ignore_pilots: bool = False) -> tuple[np.ndarray, np.ndarray, float, bool]:
     d = json.loads(pathlib.Path(json_path).read_text(encoding="utf-8"))
     arc = d.get("leo_arc") or d
-    pilots = arc.get("pilots") or []
+    raw_pilots = arc.get("pilots") or []
+    pilots = [] if ignore_pilots else raw_pilots
+    p_vals = [float(x["ppm"]) for x in pilots if isinstance(x, dict) and "ppm" in x]
+    has_live_pilot = (not ignore_pilots) and (len(p_vals) >= 2)
     bursts = arc.get("bursts") or []
+    if ignore_pilots:
+        bursts = [{k: v for k, v in b.items() if k != "f_corr_hz"} for b in bursts]
     if not bursts:
-        return np.array([]), np.array([]), 1_626_416_666.67
+        return np.array([]), np.array([]), 1_626_416_666.67, False
     pts, f_ref = _normalize_burst_channels(bursts, pilots)
     if len(pts) < 6:
-        return np.array([]), np.array([]), f_ref
+        return np.array([]), np.array([]), f_ref, has_live_pilot
     t0_ref = float(bursts[0]["t"])
     ts_a = np.array([t0_ref + p[1] for p in pts], dtype=np.float64)
     fs_a = np.array([p[2] for p in pts], dtype=np.float64)
     dt = ts_a - ts_a[0]
+    dt_mid = 0.5 * float(dt[-1])
     r_e = MEAN_EARTH_R_KM * 1000.0
 
     def _sph_fit(p: np.ndarray) -> np.ndarray:
-        t_tca_p, psi_p, h_p, df0_p = float(p[0]), float(p[1]), float(p[2]), float(p[3])
+        t_tca_p, psi_p, h_p, df0_p, df1_p = float(p[0]), float(p[1]), float(p[2]), float(p[3]), float(p[4])
         ro = r_e + h_p * 1000.0
         om = math.sqrt(GM_EARTH / (ro ** 3))
         tau = dt - t_tca_p
         cpsi = math.cos(psi_p) * np.cos(om * tau)
         rho = np.sqrt(r_e ** 2 + ro ** 2 - 2.0 * r_e * ro * cpsi)
         rdot = (r_e * ro * math.cos(psi_p) * om * np.sin(om * tau)) / rho
-        ftx = f_ref + df0_p
+        ftx = f_ref + df0_p + df1_p * (dt - dt_mid)
         return (ftx - ftx * (rdot / C_MPS)) - fs_a
 
-    p0 = np.array([0.5 * float(dt[-1]), 0.05, 780.0, float(np.median(fs_a) - f_ref)])
-    lo = [-250.0, 1e-4, 350.0, -80000.0]
-    hi = [float(dt[-1]) + 250.0, 0.55, 1800.0, 80000.0]
+    drift_lim = 0.05 if has_live_pilot else 15.0
+    p0 = np.array([dt_mid, 0.05, 780.0, float(np.median(fs_a) - f_ref), 0.0])
+    lo = [-250.0, 1e-4, 350.0, -120000.0, -drift_lim]
+    hi = [float(dt[-1]) + 250.0, 0.55, 1800.0, 120000.0, +drift_lim]
     s1 = solve_nls(_sph_fit, p0, lo, hi, soft_scale=80.0)
     s2 = solve_nls(_sph_fit, s1.x, lo, hi, soft_scale=25.0)
-    inl = np.abs(_sph_fit(s2.x)) < 120.0
+    inl = np.abs(_sph_fit(s2.x)) < (120.0 if has_live_pilot else 160.0)
     ts_in, fs_in = ts_a[inl], fs_a[inl]
     if len(ts_in) < 8 or float(ts_in[-1] - ts_in[0]) < 20.0 or float(fs_in[-1] - fs_in[0]) > -800.0:
-        return np.array([]), np.array([]), f_ref
-    return ts_in, fs_in, f_ref
+        return np.array([]), np.array([]), f_ref, has_live_pilot
+    return ts_in, fs_in, f_ref, has_live_pilot
 
 
 def _extract_iono_epochs_from_file(json_path: str) -> list[dict]:
@@ -1084,9 +1159,66 @@ def cmd_pilot(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2))
 
 
+def cmd_hi_pilot(args: argparse.Namespace) -> None:
+    """Measure absolute receiver ppm offset directly off Galactic 1,420.40575177 MHz neutral hydrogen."""
+    rate, nfft, gain = 2_400_000, 4096, args.gain
+    f_center = int(round(HI_REST_HZ))
+    hop_hz = int(round(args.throw_khz * 500.0))
+    f_lo_a, f_lo_b = f_center - hop_hz, f_center + hop_hz
+    acc_a = np.zeros(nfft, dtype=np.float64)
+    acc_b = np.zeros(nfft, dtype=np.float64)
+    for cyc in range(args.cycles):
+        if cyc % 2 == 0:
+            iq_a, _ = capture_iq(f_lo_a, rate, gain, args.dwell, "hipa")
+            iq_b, _ = capture_iq(f_lo_b, rate, gain, args.dwell, "hipb")
+        else:
+            iq_b, _ = capture_iq(f_lo_b, rate, gain, args.dwell, "hipb")
+            iq_a, _ = capture_iq(f_lo_a, rate, gain, args.dwell, "hipa")
+        acc_a += psd_welch(iq_a, nfft)
+        acc_b += psd_welch(iq_b, nfft)
+    r_bb = acc_a / np.maximum(acc_b, 1e-12) - 1.0
+    f_bb = np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / rate))
+    fit_mask = (np.abs(f_bb) <= 850_000.0) & (np.abs(f_bb - hop_hz) > 160_000.0) & (np.abs(f_bb + hop_hz) > 160_000.0)
+    med_r = float(np.median(r_bb[fit_mask]))
+    mad_r = float(np.median(np.abs(r_bb[fit_mask] - med_r))) * 1.4826 + 1e-9
+    clean_fit = fit_mask & (np.abs(r_bb - med_r) <= 4.0 * mad_r)
+    r_flat = r_bb - np.polyval(np.polyfit(f_bb[clean_fit] / 1e6, r_bb[clean_fit], deg=4), f_bb / 1e6)
+    df_bin = rate / nfft
+    shift_bins = int(round(hop_hz / df_bin))
+    mid = nfft // 2
+    half_span = int(round((hop_hz - 160_000.0) / df_bin))
+    idx_offsets = np.arange(-half_span, half_span + 1)
+    folded = 0.5 * (r_flat[mid + shift_bins + idx_offsets] - r_flat[mid - shift_bins + idx_offsets])
+    folded_sm = np.convolve(folded, np.ones(16) / 16.0, mode="same")
+    f_off_hz = idx_offsets * df_bin
+    v_corr_kms = 0.0
+    if args.lat is not None and args.lon is not None:
+        v_corr_kms = astro_zenith_and_lsr(datetime.datetime.now(datetime.timezone.utc), args.lat, args.lon)["v_obs_lsr_proj_kms"]
+    f_expect_shift = HI_REST_HZ * (-v_corr_kms / C_KMS)
+    srch = np.abs(f_off_hz - f_expect_shift) <= 220_000.0
+    w_pos = np.maximum(0.0, folded_sm[srch] - float(np.percentile(folded_sm[srch], 35)))
+    if float(np.sum(w_pos)) > 1e-12:
+        f_meas_off = float(np.sum(w_pos * f_off_hz[srch]) / np.sum(w_pos))
+    else:
+        f_meas_off = float(f_off_hz[srch][int(np.argmax(folded_sm[srch]))])
+    # Apparent frequency offset = f_sky_expected - f_lo_true = f_expect_shift - f_center * ppm * 1e-6
+    ppm_hi = 1e6 * (f_expect_shift - f_meas_off) / HI_REST_HZ
+    wing_sig = float(np.std(folded_sm[np.abs(f_off_hz - f_meas_off) > 180_000.0])) + 1e-12
+    pk_snr = float(np.max(folded_sm[srch]) / wing_sig)
+    print(json.dumps({
+        "t": round(time.time(), 3),
+        "hi_rest_hz": HI_REST_HZ,
+        "lsr_correction_kms": round(v_corr_kms, 3),
+        "centroid_offset_hz": round(f_meas_off, 2),
+        "ppm": round(ppm_hi, 4),
+        "line_snr_sigma": round(pk_snr, 2),
+    }, indent=2))
+
+
 def cmd_hi_folded(args: argparse.Namespace) -> None:
     def _run(fz, sub):
-        pilot = measure_flipper_pilot_once(fz, sub) if fz is not None else {"ppm": float(args.ppm), "t": time.time()}
+        ppm_in = 0.0 if args.ppm is None else float(args.ppm)
+        pilot = measure_flipper_pilot_once(fz, sub) if fz is not None else {"ppm": ppm_in, "t": time.time()}
         ephem = astro_zenith_and_lsr(datetime.datetime.now(datetime.timezone.utc), args.lat, args.lon)
         rate, nfft, gain = 2_400_000, 1024, args.gain
         f_center_sdr = int(round(HI_REST_HZ * (1.0 + pilot["ppm"] * 1e-6)))
@@ -1132,7 +1264,8 @@ def cmd_hi_folded(args: argparse.Namespace) -> None:
 
 def cmd_hi_ref(args: argparse.Namespace) -> None:
     def _run(fz, sub):
-        pilot = measure_flipper_pilot_once(fz, sub) if fz is not None else {"ppm": float(args.ppm), "t": time.time()}
+        ppm_in = 0.0 if args.ppm is None else float(args.ppm)
+        pilot = measure_flipper_pilot_once(fz, sub) if fz is not None else {"ppm": ppm_in, "t": time.time()}
         ephem = astro_zenith_and_lsr(datetime.datetime.now(datetime.timezone.utc), args.lat, args.lon)
         rate, nfft = 2_400_000, 1024
         f_center_sdr = int(round(HI_REST_HZ * (1.0 + pilot["ppm"] * 1e-6)))
@@ -1181,14 +1314,15 @@ def cmd_leo_arc(args: argparse.Namespace) -> None:
     def _run(fz, sub):
         f_lo = int(round(args.freq_mhz * 1e6))
         rate = 2_048_000
-        pilots = [measure_flipper_pilot_once(fz, sub)] if fz is not None else [{"t": time.time(), "ppm": float(args.ppm)}]
+        ppm_in = 0.0 if args.ppm is None else float(args.ppm)
+        pilots = [measure_flipper_pilot_once(fz, sub)] if fz is not None else [{"t": time.time(), "ppm": ppm_in}]
         all_bursts: list[dict] = []
         for seg_i in range(args.segments):
             iq_seg, t_st = capture_iq(f_lo, rate, args.gain, args.seg_seconds, f"leo{seg_i}")
             if fz is not None:
                 pilots.append(measure_flipper_pilot_once(fz, sub))
             else:
-                pilots.append({"t": time.time(), "ppm": float(args.ppm)})
+                pilots.append({"t": time.time(), "ppm": ppm_in})
             all_bursts.extend(extract_lband_bursts(iq_seg, t_st, f_lo, rate))
             del iq_seg
         if all_bursts:
@@ -1213,14 +1347,15 @@ def cmd_fit_orbit(args: argparse.Namespace) -> None:
     arc = data.get("leo_arc") or data.get("iridium_arc") or data
     bursts = arc.get("bursts") or arc.get("bursts_sample") or []
     pilots = arc.get("pilots")
-    print(json.dumps(fit_tracks_and_invert_orbit(bursts, args.lat, pilots=pilots), indent=2))
+    no_pilot = bool(getattr(args, "no_pilot", False))
+    print(json.dumps(fit_tracks_and_invert_orbit(bursts, args.lat, pilots=pilots, ignore_pilots=no_pilot), indent=2))
 
 
 def cmd_tle_locate(args: argparse.Namespace) -> None:
     tle_lines = [ln.strip() for ln in pathlib.Path(args.tle).read_text(encoding="utf-8").splitlines() if ln.strip()]
     sats = [(tle_lines[i], tle_lines[i + 1], tle_lines[i + 2]) for i in range(0, len(tle_lines) - 2, 3) if tle_lines[i + 1].startswith("1 ")]
-    t1, f1, f_ref1 = _extract_dominant_track_from_file(args.pass1)
-    t2, f2, f_ref2 = _extract_dominant_track_from_file(args.pass2)
+    t1, f1, f_ref1, _ = _extract_dominant_track_from_file(args.pass1)
+    t2, f2, f_ref2, _ = _extract_dominant_track_from_file(args.pass2)
     sat_p1 = [(name, *_tle_ecef(l1, l2, t1)) for name, l1, l2 in sats]
     sat_p2 = [(name, *_tle_ecef(l1, l2, t2)) for name, l1, l2 in sats]
     seeds = []
@@ -1272,11 +1407,8 @@ def cmd_tle_locate(args: argparse.Namespace) -> None:
     print(json.dumps({"solutions": out}, indent=2))
 
 
-def _measure_multiband_diurnal_addons() -> dict:
-    """Sample geographic-data-free higher-frequency diurnal and orbital channels (50.3 MHz meteor/Es,
-    137.5 MHz & 436.75 MHz unclipped sun-synchronous Doppler + S-curves, 1,090 MHz envelope/cumulant,
-    and 49.0/446.5 MHz Dicke Galactic synchrotron drift).
-    """
+def _measure_multiband_diurnal_addons(include_satellites: bool = True, natural_only: bool = False) -> dict:
+    """Sample geographic-data-free higher-frequency diurnal, meteoric, sidereal, and optional orbital channels."""
     out: dict = {}
 
     # 1) 50.300 MHz 6-meter meteor-scatter & sporadic-E transient ping detector (48 x 50 ms frames)
@@ -1303,7 +1435,7 @@ def _measure_multiband_diurnal_addons() -> dict:
         "max_ping_db": round(float(np.max(frame_peaks50)), 2),
     }
 
-    # 2) Dual-shell sun-synchronous moving-Doppler & closed-loop S-curve capture (137.500 MHz VHF + 436.750 MHz UHF)
+    # 2) Optional dual-shell sun-synchronous moving-Doppler & closed-loop S-curve capture (137.500 MHz VHF + 436.750 MHz UHF)
     def _scan_sso_band(
         f_center_hz: int,
         gain_db: float,
@@ -1406,63 +1538,70 @@ def _measure_multiband_diurnal_addons() -> dict:
                 info_b["sso_arc"] = {"t_utc": arc_ts, "f_hz": arc_fs}
         return info_b
 
-    out["vhf_sso_137m"] = _scan_sso_band(137_500_000, 25.4, 9600, -42.0, -5.5, 20, 25, -120.0, "s137")
-    out["uhf_sso_436m"] = _scan_sso_band(436_750_000, 28.0, 13600, -150.0, -28.0, 26, 20, -320.0, "s436")
+    if include_satellites:
+        out["vhf_sso_137m"] = _scan_sso_band(137_500_000, 25.4, 9600, -42.0, -5.5, 20, 25, -120.0, "s137")
+        out["uhf_sso_436m"] = _scan_sso_band(436_750_000, 28.0, 13600, -150.0, -28.0, 26, 20, -320.0, "s436")
 
-    # 3) 1,090.000 MHz worldwide secondary radar: 32s sub-window occupancy + Wick 4th-order cumulant k4 = <r^4>/<r^2>^2 - 2
-    hits_per_win: list[int] = []
-    active_1s_total = 0
-    k4_all_blocks: list[np.ndarray] = []
-    for wi in range(4):
-        time.sleep(0.15)
-        iq1090, _ = capture_iq(1_090_000_000, 2_000_000, 49.6, 8.0, f"p1090_{wi}")
-        mag = np.abs(iq1090).astype(np.float32)
-        del iq1090
-        # Campbell shot-noise / Wick thermal cumulant across 1-ms (2,000-sample) blocks
-        n_1ms = len(mag) // 2000
-        if n_1ms >= 100:
-            p2_blk = (mag[: n_1ms * 2000].astype(np.float64) ** 2).reshape(n_1ms, 2000)
-            k4_b = np.mean(p2_blk * p2_blk, axis=1) / (np.mean(p2_blk, axis=1) ** 2 + 1e-18) - 2.0
-            k4_all_blocks.append(k4_b)
-        med = float(np.median(mag))
-        mad = float(np.median(np.abs(mag - med))) * 1.4826 + 1e-6
-        n = len(mag) - 130
-        p_min = np.minimum.reduce([mag[0:n], mag[2 : n + 2], mag[7 : n + 7], mag[9 : n + 9]])
-        g_max = np.maximum.reduce([mag[1 : n + 1], mag[3 : n + 3], mag[4 : n + 4], mag[5 : n + 5], mag[8 : n + 8], mag[10 : n + 10]])
-        cand = np.where((p_min >= med + 4.8 * mad) & (g_max <= 0.55 * p_min))[0]
-        del p_min, g_max
-        hits_w = 0
-        sec_seen: set[int] = set()
-        last_i = -200
-        for idx in cand:
-            if int(idx) - last_i >= 120:
-                if float(np.mean(mag[int(idx) + 16 : int(idx) + 120])) >= med + 1.2 * mad:
-                    hits_w += 1
-                    last_i = int(idx)
-                    sec_seen.add(min(7, int(idx) // 2_000_000))
-        del mag
-        active_1s_total += len(sec_seen)
-        hits_per_win.append(hits_w)
-    tot1090 = int(sum(hits_per_win))
-    k4_cat = np.concatenate(k4_all_blocks) if k4_all_blocks else np.zeros(1)
-    out["lband_1090m"] = {
-        "frames_8s": int(round(tot1090 / 4.0)),
-        "frames_total": tot1090,
-        "windows_s": [8.0] * 4,
-        "frames_per_window": hits_per_win,
-        "active_secs_32s": int(active_1s_total),
-        "wick_k4_p75": round(float(np.percentile(k4_cat, 75)), 5),
-        "wick_k4_p90": round(float(np.percentile(k4_cat, 90)), 5),
-        "rate_hz": round(tot1090 / 32.0, 3),
-    }
+    # 3) Optional 1,090.000 MHz secondary radar: 32s sub-window occupancy + Wick 4th-order cumulant (skipped under --natural-only)
+    if not natural_only:
+        hits_per_win: list[int] = []
+        active_1s_total = 0
+        k4_all_blocks: list[np.ndarray] = []
+        for wi in range(4):
+            time.sleep(0.15)
+            iq1090, _ = capture_iq(1_090_000_000, 2_000_000, 49.6, 8.0, f"p1090_{wi}")
+            mag = np.abs(iq1090).astype(np.float32)
+            del iq1090
+            n_1ms = len(mag) // 2000
+            if n_1ms >= 100:
+                p2_blk = (mag[: n_1ms * 2000].astype(np.float64) ** 2).reshape(n_1ms, 2000)
+                k4_b = np.mean(p2_blk * p2_blk, axis=1) / (np.mean(p2_blk, axis=1) ** 2 + 1e-18) - 2.0
+                k4_all_blocks.append(k4_b)
+            med = float(np.median(mag))
+            mad = float(np.median(np.abs(mag - med))) * 1.4826 + 1e-6
+            n = len(mag) - 130
+            p_min = np.minimum.reduce([mag[0:n], mag[2 : n + 2], mag[7 : n + 7], mag[9 : n + 9]])
+            g_max = np.maximum.reduce([mag[1 : n + 1], mag[3 : n + 3], mag[4 : n + 4], mag[5 : n + 5], mag[8 : n + 8], mag[10 : n + 10]])
+            cand = np.where((p_min >= med + 4.8 * mad) & (g_max <= 0.55 * p_min))[0]
+            del p_min, g_max
+            hits_w = 0
+            sec_seen: set[int] = set()
+            last_i = -200
+            for idx in cand:
+                if int(idx) - last_i >= 120:
+                    if float(np.mean(mag[int(idx) + 16 : int(idx) + 120])) >= med + 1.2 * mad:
+                        hits_w += 1
+                        last_i = int(idx)
+                        sec_seen.add(min(7, int(idx) // 2_000_000))
+            del mag
+            active_1s_total += len(sec_seen)
+            hits_per_win.append(hits_w)
+        tot1090 = int(sum(hits_per_win))
+        k4_cat = np.concatenate(k4_all_blocks) if k4_all_blocks else np.zeros(1)
+        out["lband_1090m"] = {
+            "frames_8s": int(round(tot1090 / 4.0)),
+            "frames_total": tot1090,
+            "windows_s": [8.0] * 4,
+            "frames_per_window": hits_per_win,
+            "active_secs_32s": int(active_1s_total),
+            "wick_k4_p75": round(float(np.percentile(k4_cat, 75)), 5),
+            "wick_k4_p90": round(float(np.percentile(k4_cat, 90)), 5),
+            "rate_hz": round(tot1090 / 32.0, 3),
+        }
 
-    # 4) Dual-band Dicke-ratio Galactic synchrotron sidereal drift scan (49.0 MHz vs 446.5 MHz on same R820T die)
+    # 4) Multi-band Dicke-ratio Galactic synchrotron sidereal drift scan (49.0 MHz, ITU-protected 408.0 MHz, and 446.5 MHz)
     time.sleep(0.12)
     iq49, _ = capture_iq(49_000_000, 2_048_000, 40.2, 1.3, "gal49")
     pb49 = 10.0 * np.log10(psd_welch(iq49, 4096) + 1e-12)
     del iq49
     med49 = np.median(np.stack([np.roll(pb49, k) for k in (-2, -1, 0, 1, 2)], axis=0), axis=0)[448:3648]
     fl49 = float(np.percentile(med49, 20))
+    time.sleep(0.10)
+    iq408, _ = capture_iq(408_000_000, 2_048_000, 40.2, 1.3, "gal408")
+    pb408 = 10.0 * np.log10(psd_welch(iq408, 4096) + 1e-12)
+    del iq408
+    med408 = np.median(np.stack([np.roll(pb408, k) for k in (-2, -1, 0, 1, 2)], axis=0), axis=0)[448:3648]
+    fl408 = float(np.percentile(med408, 20))
     time.sleep(0.10)
     iq446, _ = capture_iq(446_500_000, 2_048_000, 40.2, 1.3, "gal446")
     pb446 = 10.0 * np.log10(psd_welch(iq446, 4096) + 1e-12)
@@ -1471,14 +1610,20 @@ def _measure_multiband_diurnal_addons() -> dict:
     fl446 = float(np.percentile(med446, 20))
     out["galactic_dicke"] = {
         "fl_49_db": round(fl49, 3),
+        "fl_408_db": round(fl408, 3),
         "fl_446_db": round(fl446, 3),
+        "diff_408_db": round(fl408 - fl446, 3),
         "diff_db": round(fl49 - fl446, 3),
     }
     return out
 
 
-def _measure_hf_skywave_epoch(include_multiband: bool = True) -> dict:
-    """Sample an 8-point 24.8-35.5 MHz upper-HF continuum profile plus multi-band VHF/L-band diurnal observables."""
+def _measure_hf_skywave_epoch(
+    include_multiband: bool = True,
+    include_satellites: bool = True,
+    natural_only: bool = False,
+) -> dict:
+    """Sample an 8-point 24.8-35.5 MHz upper-HF continuum profile plus multi-band VHF/UHF/L-band observables."""
     t_utc = time.time()
     hf_pts = []
     x_blk = np.linspace(-1.0, 1.0, 16)
@@ -1509,42 +1654,104 @@ def _measure_hf_skywave_epoch(include_multiband: bool = True) -> dict:
         p["pll_locked"] = bool(p["floor_db"] >= ref_floor - 14.0)
     res = {"utc": round(t_utc, 3), "bands": hf_pts}
     if include_multiband:
-        res.update(_measure_multiband_diurnal_addons())
+        res.update(_measure_multiband_diurnal_addons(include_satellites=include_satellites, natural_only=natural_only))
     return res
 
 
 def cmd_coldstart_survey(args: argparse.Namespace) -> None:
-    """Record bracketed 26-34 MHz F2 skywave ionization epochs and a calibrated LEO Doppler pass (zero geographic priors)."""
-    iono_start = _measure_hf_skywave_epoch()
+    """Record bracketed F2 skywave, meteor, and Galactic epochs plus an optional LEO Doppler pass."""
+    no_sats = bool(getattr(args, "no_satellites", False))
+    nat_only = bool(getattr(args, "natural_only", False))
+    iono_start = _measure_hf_skywave_epoch(include_satellites=(not no_sats), natural_only=nat_only)
+    pilots: list[dict] = []
+    bursts: list[dict] = []
+    if not no_sats:
+        ppm_in = 0.0 if args.ppm is None else float(args.ppm)
 
-    def _with_fz(fz, sub):
-        pilots = [measure_flipper_pilot_once(fz, sub)] if fz is not None else [{"t": time.time(), "ppm": float(args.ppm)}]
-        f_leo = int(round(args.freq_mhz * 1e6))
-        bursts = []
-        for si in range(args.segments):
-            time.sleep(0.18)
-            iq_s, ts_s = capture_iq(f_leo, 2_048_000, 49.6, args.seg_seconds, f"cs_{si}")
-            pilots.append(measure_flipper_pilot_once(fz, sub) if fz is not None else {"t": time.time(), "ppm": float(args.ppm)})
-            bursts.extend(extract_lband_bursts(iq_s, ts_s, f_leo, 2_048_000))
-            del iq_s
-        return pilots, bursts
+        def _with_fz(fz, sub):
+            p_l = [measure_flipper_pilot_once(fz, sub)] if fz is not None else [{"t": time.time(), "ppm": ppm_in}]
+            f_leo = int(round(args.freq_mhz * 1e6))
+            b_l = []
+            for si in range(args.segments):
+                time.sleep(0.18)
+                iq_s, ts_s = capture_iq(f_leo, 2_048_000, 49.6, args.seg_seconds, f"cs_{si}")
+                p_l.append(measure_flipper_pilot_once(fz, sub) if fz is not None else {"t": time.time(), "ppm": ppm_in})
+                b_l.extend(extract_lband_bursts(iq_s, ts_s, f_leo, 2_048_000))
+                del iq_s
+            return p_l, b_l
 
-    pilots, bursts = with_pilot_session(args.allow_tx, args.ppm, args.port, _with_fz)
-    iono_end = _measure_hf_skywave_epoch()
-    payload = {
-        "ionosphere_epochs": [iono_start, iono_end],
-        "leo_arc": {"pilots": pilots, "bursts": bursts},
-    }
+        pilots, bursts = with_pilot_session(args.allow_tx, args.ppm, args.port, _with_fz)
+    iono_end = _measure_hf_skywave_epoch(include_satellites=(not no_sats), natural_only=nat_only)
+    payload: dict = {"ionosphere_epochs": [iono_start, iono_end]}
+    if not no_sats:
+        payload["leo_arc"] = {"pilots": pilots, "bursts": bursts}
     out_p = pathlib.Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(json.dumps({"saved": str(out_p), "bursts": len(bursts), "iono_epochs": 2}, indent=2))
+    print(json.dumps({"saved": str(out_p), "bursts": len(bursts), "iono_epochs": 2, "no_satellites": no_sats}, indent=2))
+
+
+def _project_pass_nuisance(tk: np.ndarray, diff: np.ndarray, project_drift: bool) -> np.ndarray:
+    """Analytically project out unknown constant carrier offset and (in crystal-free mode) linear LO thermal drift."""
+    df0_opt = float(np.clip(-np.mean(diff), -120000.0, 120000.0))
+    res = diff + df0_opt
+    if project_drift and len(tk) >= 8:
+        tc = tk - float(np.mean(tk))
+        df1_opt = float(np.clip(-float(np.sum(tc * res)) / (float(np.sum(tc * tc)) + 100.0), -15.0, 15.0))
+        res = res + df1_opt * tc
+    return res
+
+
+def _galactic_synchrotron_sky_map(lats_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute expected upper-hemisphere Galactic synchrotron sky curve T_ant(lat, lst) over 320 Fibonacci-sphere pointings."""
+    n_sky = 320
+    idx_s = np.arange(n_sky, dtype=np.float64)
+    phi_fib = math.pi * (3.0 - math.sqrt(5.0))
+    z_eq = 1.0 - 2.0 * (idx_s + 0.5) / n_sky
+    r_xy = np.sqrt(np.maximum(0.0, 1.0 - z_eq * z_eq))
+    ra_fib = idx_s * phi_fib
+    sx_eq = r_xy * np.cos(ra_fib)
+    sy_eq = r_xy * np.sin(ra_fib)
+    sz_eq = z_eq
+
+    r_gal = np.array([
+        [-0.0548755604, -0.8734370902, -0.4838350155],
+        [+0.4941094279, -0.4448296300, +0.7469822445],
+        [-0.8676661490, -0.1980763734, +0.4559837762],
+    ])
+    gx = r_gal[0, 0] * sx_eq + r_gal[0, 1] * sy_eq + r_gal[0, 2] * sz_eq
+    gy = r_gal[1, 0] * sx_eq + r_gal[1, 1] * sy_eq + r_gal[1, 2] * sz_eq
+    gz = np.clip(r_gal[2, 0] * sx_eq + r_gal[2, 1] * sy_eq + r_gal[2, 2] * sz_eq, -1.0, 1.0)
+    l_gal = np.arctan2(gy, gx)
+    b_gal = np.arcsin(gz)
+    l_vela = ((l_gal + math.radians(70.0) + math.pi) % (2.0 * math.pi)) - math.pi
+
+    t_sky = (
+        1.0
+        + 2.4 * np.exp(-0.5 * (b_gal / math.radians(9.5)) ** 2) * (1.0 + 0.55 * np.cos(l_gal))
+        + 5.2 * np.exp(-0.5 * ((l_gal / math.radians(18.0)) ** 2 + (b_gal / math.radians(7.5)) ** 2))
+        + 2.1 * np.exp(-0.5 * (((l_gal - math.radians(80.0)) / math.radians(11.0)) ** 2 + (b_gal / math.radians(6.5)) ** 2))
+        + 1.1 * np.exp(-0.5 * (((l_gal - math.radians(112.0)) / math.radians(10.0)) ** 2 + ((b_gal + math.radians(2.0)) / math.radians(6.5)) ** 2))
+        + 1.4 * np.exp(-0.5 * ((l_vela / math.radians(16.0)) ** 2 + (b_gal / math.radians(7.0)) ** 2))
+        + 0.7 * np.exp(-0.5 * (((l_gal - math.radians(30.0)) / math.radians(18.0)) ** 2 + ((b_gal - math.radians(28.0)) / math.radians(20.0)) ** 2))
+    )
+
+    lst_grid = np.linspace(0.0, 2.0 * math.pi, 72, endpoint=False)
+    clat = np.cos(np.radians(lats_deg))[:, None, None]
+    slat = np.sin(np.radians(lats_deg))[:, None, None]
+    clst = np.cos(lst_grid)[None, :, None]
+    slst = np.sin(lst_grid)[None, :, None]
+    cos_z = clat * (clst * sx_eq[None, None, :] + slst * sy_eq[None, None, :]) + slat * sz_eq[None, None, :]
+    gain_sky = np.where(cos_z > 0.05, cos_z * (1.35 - 0.55 * cos_z * cos_z), 0.0)
+    t_ant_map = np.sum(gain_sky * t_sky[None, None, :], axis=2) / (np.sum(gain_sky, axis=2) + 1e-12)
+    return lst_grid, t_ant_map
 
 
 def closed_form_coldstart_seed(
     rp: list[tuple[np.ndarray, np.ndarray, float]],
     h_seed: float,
     iono_epochs: list[dict],
+    project_drift: bool = False,
 ) -> dict:
     """Exact 3D Euclidean Chord, Spin-Axis Cross-Product, and Spherical Navigational Triangle closed-form solver.
 
@@ -1569,7 +1776,12 @@ def closed_form_coldstart_seed(
             rho = np.sqrt(r_e ** 2 + ro ** 2 - 2.0 * r_e * ro * cpsi)
             rdot = (r_e * ro * math.cos(psi_k) * om * np.sin(om * dt)) / rho
             ftx = fr_k + df_k
-            out.append((ftx - ftx * (rdot / C_MPS)) - fk)
+            diff_k = (ftx - ftx * (rdot / C_MPS)) - fk
+            if project_drift and len(tk) >= 8:
+                tc_s = tk - float(np.mean(tk))
+                df1_s = float(np.clip(-float(np.sum(tc_s * diff_k)) / (float(np.sum(tc_s * tc_s)) + 100.0), -15.0, 15.0))
+                diff_k = diff_k + df1_s * tc_s
+            out.append(diff_k)
         return np.concatenate(out)
 
     x0 = [h_seed]
@@ -1719,12 +1931,20 @@ def closed_form_coldstart_seed(
 
 
 def cmd_blind_coldstart(args: argparse.Namespace) -> None:
-    """Almanac-free, geographic-data-free, zero-bit whole-Earth cold-start locator using pure orbital and solar-ionospheric physics."""
+    """Almanac-free, geographic-data-free, zero-bit whole-Earth cold-start locator."""
+    no_satellites = bool(getattr(args, "no_satellites", False))
+    no_pilot = bool(getattr(args, "no_pilot", False))
     all_files = list(dict.fromkeys([args.survey_json, *args.passes]))
 
-    extracted = [_extract_dominant_track_from_file(p) for p in all_files]
-    valid_passes = [(t, f, fr) for t, f, fr in extracted if len(t) >= 8]
-    valid_passes.sort(key=lambda x: float(x[0][0]))
+    if no_satellites:
+        valid_passes: list[tuple[np.ndarray, np.ndarray, float]] = []
+        project_drift = False
+    else:
+        extracted = [_extract_dominant_track_from_file(p, ignore_pilots=no_pilot) for p in all_files]
+        valid_passes = [(t, f, fr) for t, f, fr, _ in extracted if len(t) >= 8]
+        valid_passes.sort(key=lambda x: float(x[0][0]))
+        any_live_pilots = any(hp for t, _, _, hp in extracted if len(t) >= 8)
+        project_drift = no_pilot or (not any_live_pilots)
 
     iono_epochs: list[dict] = []
     for fp in all_files:
@@ -1735,14 +1955,15 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
     lons = np.linspace(-180.0, 179.5, 720)
     f_ref = valid_passes[0][2] if valid_passes else 1_626_416_666.67
 
-    # 1) Almanac-free Multi-Plane Walker Constellation |latitude| + J3 hemisphere log-likelihood
+    # 1) Optional Almanac-free Multi-Plane Walker Constellation |latitude| + J3 hemisphere log-likelihood
     ll_lat_1d = np.zeros_like(lats)
     ll_j3_hemi = np.zeros_like(lats)
-    leo_meta: dict = {"used_passes": 0, "clusters_used": 0}
+    leo_meta: dict = {"used_passes": 0, "clusters_used": 0, "crystal_free_drift_projected": bool(project_drift)}
     if len(valid_passes) >= 2:
         r_e_nom = MEAN_EARTH_R_KM * 1000.0
         t_best_arc, f_best_arc, fr_best = max(valid_passes, key=lambda x: float(x[0][-1] - x[0][0]))
         t_b0 = t_best_arc - t_best_arc[0]
+        tb_mid = 0.5 * float(t_b0[-1])
 
         def _sph_seed(p: np.ndarray) -> np.ndarray:
             ro = r_e_nom + p[2] * 1000.0
@@ -1751,14 +1972,15 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
             cpsi = math.cos(p[1]) * np.cos(om * dt)
             rho = np.sqrt(r_e_nom ** 2 + ro ** 2 - 2.0 * r_e_nom * ro * cpsi)
             rdot = (r_e_nom * ro * math.cos(p[1]) * om * np.sin(om * dt)) / rho
-            ftx = fr_best + p[3]
+            ftx = fr_best + p[3] + (p[4] * (t_b0 - tb_mid) if project_drift else 0.0)
             return (ftx - ftx * (rdot / C_MPS)) - f_best_arc
 
+        d_lim0 = 15.0 if project_drift else 0.01
         s_init = solve_nls(
             _sph_seed,
-            np.array([0.5 * float(t_b0[-1]), 0.05, 800.0, float(np.median(f_best_arc) - fr_best)]),
-            [-200.0, 0.0001, 400.0, -60000.0],
-            [350.0, 0.45, 1600.0, 60000.0],
+            np.array([tb_mid, 0.05, 800.0, float(np.median(f_best_arc) - fr_best), 0.0]),
+            [-200.0, 0.0001, 400.0, -120000.0, -d_lim0],
+            [350.0, 0.45, 1600.0, 120000.0, +d_lim0],
             soft_scale=35.0,
         )
         h_seed = float(np.clip(s_init.x[2], 450.0, 1450.0))
@@ -1787,8 +2009,7 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
 
                 def _sp_res(x: np.ndarray) -> np.ndarray:
                     fp = eci_rotating_doppler(tk0, float(x[1]), float(x[0]), h_seed, 0.0, fr0, 38.0, inc_deg=86.0)[0]
-                    d = fp - fk0
-                    return d - np.mean(d)
+                    return _project_pass_nuisance(tk0, fp - fk0, project_drift)
 
                 sol_p = solve_nls(_sp_res, np.array([rc_p, us_p]), [rc_p - 0.65, -2.0 * np.pi], [rc_p + 0.65, 2.0 * np.pi], max_nfev=35)
                 rms_br.append(float(np.sqrt(np.mean(sol_p.fun ** 2))))
@@ -1823,7 +2044,7 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
             t0 = float(valid_passes[0][0][0])
             coplanar_clusters = [(t0, [(t - t0, f, fr) for t, f, fr in valid_passes[:2]])]
 
-        cf_per_cluster = [closed_form_coldstart_seed(cl_rp, h_seed, iono_epochs) for _, cl_rp in coplanar_clusters]
+        cf_per_cluster = [closed_form_coldstart_seed(cl_rp, h_seed, iono_epochs, project_drift=project_drift) for _, cl_rp in coplanar_clusters]
         if len(cf_per_cluster) == 1:
             cf_seed = cf_per_cluster[0]
         else:
@@ -1863,9 +2084,7 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
             chunks = []
             for (tk, fk, fr_k), duk in zip(cl_rp, du_list):
                 fp0 = eci_rotating_doppler(tk, u0_v + duk, raan_v, h_v, 0.0, fr_k, lv, 0.0, inc_deg=inc_v)[0]
-                diff = fp0 - fk
-                df0_opt = float(np.clip(-np.mean(diff), -80000.0, 80000.0))
-                chunks.append(diff + df0_opt)
+                chunks.append(_project_pass_nuisance(tk, fp0 - fk, project_drift))
             return np.concatenate(chunks)
 
         def _eval_single_cluster(
@@ -2034,9 +2253,7 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                             inv_sig = 1.0 / math.sqrt(sig2_cl[c_i])
                             for (tk, fk, fr_k), duk in zip(cl_rp, du_per_cl[c_i]):
                                 fp0 = eci_rotating_doppler(tk, uv_c + duk, rv_c, hv, 0.0, fr_k, lv, 0.0, inc_deg=iv)[0]
-                                diff = fp0 - fk
-                                df0_opt = float(np.clip(-np.mean(diff), -80000.0, 80000.0))
-                                out_c.append((diff + df0_opt) * inv_sig)
+                                out_c.append(_project_pass_nuisance(tk, fp0 - fk, project_drift) * inv_sig)
                         return np.concatenate(out_c)
 
                     sol_j = solve_nls(_joint_mp_res, np.array(x0_j), lo_j, hi_j, max_nfev=85)
@@ -2059,8 +2276,7 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                                 for k_i, ((tk, fk, fr_k), duk) in enumerate(zip(cl_rp, du_per_cl[c_i])):
                                     d_sk = 0.0 if k_i == 0 else float(psk[1 + k_i])
                                     fp0 = eci_rotating_doppler(tk, u_c + duk + d_sk, r_c, hv_opt, 0.0, fr_k, lv, 0.0, inc_deg=iv_opt)[0]
-                                    diff = fp0 - fk
-                                    pts_c.append((diff - np.mean(diff)) * inv_sig)
+                                    pts_c.append(_project_pass_nuisance(tk, fp0 - fk, project_drift) * inv_sig)
                                 pen_sk = (psk[2:] / 0.0012) * (25.0 * inv_sig)
                                 return np.concatenate([*pts_c, pen_sk])
 
@@ -2137,8 +2353,7 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                             pts_h = []
                             for (tk, fk, fr_k), duk in zip(cl_rp, du_opt_cl[c_i]):
                                 fp0 = eci_rotating_doppler(tk, float(p2[1]) + duk, float(p2[0]), best_rj[3], 0.0, fr_k, lat_h, 0.0, inc_deg=best_rj[4], ecc_frozen=ef_v)[0]
-                                df = fp0 - fk
-                                pts_h.append((df - np.mean(df)) * inv_s)
+                                pts_h.append(_project_pass_nuisance(tk, fp0 - fk, project_drift) * inv_s)
                             return np.concatenate(pts_h)
 
                         s_h = solve_nls(_j3_cl, np.array([rc_h, us_h]), [rc_h - 0.6, -2.0 * np.pi], [rc_h + 0.6, 2.0 * np.pi], max_nfev=45)
@@ -2267,6 +2482,7 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
     ll_iono = np.zeros((len(lats), len(lons)), dtype=np.float64)
     best_s_muf = 1.0
 
+    use_jac_prior = not (len(cl_prepared) >= 3 and span_iono_hr >= 4.0)
     for s_muf in s_cands:
         ll_cand = np.zeros((len(lats), len(lons)), dtype=np.float64)
         for w_cl, cl_slope, ep_items in cl_prepared:
@@ -2279,7 +2495,9 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
                     f_lo, f_hi = max(opens), min(closeds)
                     mu_f = 0.5 * (f_lo + f_hi)
                     sig_f = max(1.0, 0.55 * (f_hi - f_lo))
-                    ll_e = -0.5 * ((muf_grid - mu_f) / sig_f) ** 2 + np.log(np.maximum(jac_muf, 0.06))
+                    ll_e = -0.5 * ((muf_grid - mu_f) / sig_f) ** 2
+                    if use_jac_prior:
+                        ll_e = ll_e + np.log(np.maximum(jac_muf, 0.06))
                     if cl_slope is not None:
                         if cl_slope < -0.08:
                             ll_e += np.where(d_muf_dt_hr < 0.0, 0.0, -6.0)
@@ -2351,36 +2569,67 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
         sig2 = max(0.06, ss_min / max(1.0, float(len(y_vec) - 2)))
         return -0.5 * (ss_lon - ss_min) / sig2
 
-    # 3a) 50.3 MHz 6m meteor-scatter (06:00 LST Earth orbital apex) + midday sporadic-E via 2h circular Voronoi slots
+    # 3a) 50.3 MHz 2D astronomical Earth-apex horizon-occultation & sporadic-E vector geometry via 2h circular Voronoi slots
+    ll_met_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
     met_eps = [(float(e["utc"]), float(e["vhf_meteor_50m"]["ping_frames_6db"]), 1.0) for e in iono_epochs if isinstance(e.get("vhf_meteor_50m"), dict)]
     if len(met_eps) >= 6 and (met_eps[-1][0] - met_eps[0][0]) >= 18000.0:
         p_raw = [v for _, v, _ in met_eps]
         if (max(p_raw) - min(p_raw)) >= 3.0:
             ts_m, v_m = _circular_utc_slots(met_eps, slot_hours=2.0)
             if len(ts_m) >= 4 and float(np.max(v_m) - np.min(v_m)) >= 0.8:
-                tau_m = _solar_tau_matrix(ts_m)
-                g_met = 0.70 * np.cos(tau_m - (6.0 / 12.0) * math.pi) + 0.30 * np.cos(tau_m - math.pi)
-                ll_diurnal_lon += _varpro_diurnal_ll(np.log1p(v_m), g_met)
+                tau_m = _solar_tau_matrix(ts_m)  # (M, 720)
+                nd_m = (ts_m / 86400.0 + 2440587.5) - 2451545.0
+                ml_m = np.radians((280.460 + 0.9856474 * nd_m) % 360.0)
+                mg_m = np.radians((357.528 + 0.9856003 * nd_m) % 360.0)
+                lam_sm = ml_m + np.radians(1.915 * np.sin(mg_m) + 0.020 * np.sin(2.0 * mg_m))
+                eps_sm = np.radians(23.439 - 0.0000004 * nd_m)
+                s_dec_sun = np.sin(eps_sm) * np.sin(lam_sm)
+                c_dec_sun = np.sqrt(np.maximum(0.0, 1.0 - s_dec_sun * s_dec_sun))
+                # Earth's orbital velocity apex sits at lambda_sun - 90 deg: sin^2(dec_sun) + sin^2(dec_apex) == sin^2(eps) > 0 all year
+                s_dec_apx = -np.sin(eps_sm) * np.cos(lam_sm)
+                c_dec_apx = np.sqrt(np.maximum(0.0, 1.0 - s_dec_apx * s_dec_apx))
+                ym_log = np.log1p(v_m)
+                ym_c = ym_log - float(np.mean(ym_log))
+                slat_v = np.sin(np.radians(lats))
+                clat_v = np.cos(np.radians(lats))
+                cos_apx_h = np.cos(tau_m - 0.5 * math.pi)
+                cos_sun_h = np.cos(tau_m - math.pi)
+                ss_met_2d = np.empty((len(lats), len(lons)), dtype=np.float64)
+                for r0 in range(0, len(lats), 64):
+                    sl_b = slat_v[r0 : r0 + 64, None, None]
+                    cl_b = clat_v[r0 : r0 + 64, None, None]
+                    sh_apx = sl_b * s_dec_apx[None, :, None] + cl_b * (c_dec_apx[:, None] * cos_apx_h)[None, :, :]
+                    sh_sun = sl_b * s_dec_sun[None, :, None] + cl_b * (c_dec_sun[:, None] * cos_sun_h)[None, :, :]
+                    g_mb = 0.72 * np.maximum(0.0, sh_apx) + 0.28 * np.maximum(0.0, sh_sun)
+                    gc_mb = g_mb - np.mean(g_mb, axis=1, keepdims=True)
+                    vg_mb = np.sum(gc_mb * gc_mb, axis=1) + 1e-9
+                    bh_mb = np.maximum(0.0, np.sum(ym_c[None, :, None] * gc_mb, axis=1) / vg_mb)
+                    res_mb = ym_c[None, :, None] - bh_mb[:, None, :] * gc_mb
+                    ss_met_2d[r0 : r0 + 64] = np.sum(res_mb * res_mb, axis=1)
+                sm_min = float(np.min(ss_met_2d))
+                sig2_m = max(0.06, sm_min / max(1.0, float(len(ym_log) - 2)))
+                ll_met_2d = -0.5 * (ss_met_2d - sm_min) / sig2_m
 
-    # 3b) 137.5 MHz & 436.75 MHz sun-synchronous J2-resonance S-curve node inversions + 12h orbital crossing harmonics
-    sun_mean_rate = 2.0 * math.pi / (365.24219 * 86400.0)  # 1.9909866e-7 rad/s gravitational SSO resonance
+    # 3b) Optional 137.5 MHz & 436.75 MHz sun-synchronous J2-resonance S-curve node inversions + 12h crossing harmonics
+    sun_mean_rate = 2.0 * math.pi / (365.24219 * 86400.0)
     sso_arcs: list[tuple[str, dict]] = []
     sso_rows_137: list[tuple[float, float]] = []
     sso_rows_436: list[tuple[float, float]] = []
-    for e in iono_epochs:
-        tu_e = float(e.get("utc", 0.0))
-        b137 = e.get("vhf_sso_137m")
-        if isinstance(b137, dict):
-            if isinstance(b137.get("sso_arc"), dict):
-                sso_arcs.append(("137m", b137["sso_arc"]))
-            elif int(b137.get("moving_tracks", 0)) >= 1:
-                sso_rows_137.append((tu_e, float(b137["moving_tracks"])))
-        b436 = e.get("uhf_sso_436m")
-        if isinstance(b436, dict):
-            if isinstance(b436.get("sso_arc"), dict):
-                sso_arcs.append(("436m", b436["sso_arc"]))
-            elif int(b436.get("moving_tracks", 0)) >= 1:
-                sso_rows_436.append((tu_e, float(b436["moving_tracks"])))
+    if not no_satellites:
+        for e in iono_epochs:
+            tu_e = float(e.get("utc", 0.0))
+            b137 = e.get("vhf_sso_137m")
+            if isinstance(b137, dict):
+                if isinstance(b137.get("sso_arc"), dict):
+                    sso_arcs.append(("137m", b137["sso_arc"]))
+                elif int(b137.get("moving_tracks", 0)) >= 1:
+                    sso_rows_137.append((tu_e, float(b137["moving_tracks"])))
+            b436 = e.get("uhf_sso_436m")
+            if isinstance(b436, dict):
+                if isinstance(b436.get("sso_arc"), dict):
+                    sso_arcs.append(("436m", b436["sso_arc"]))
+                elif int(b436.get("moving_tracks", 0)) >= 1:
+                    sso_rows_436.append((tu_e, float(b436["moving_tracks"])))
 
     abs_lat_sso = float(leo_meta.get("best_abs_lat_deg", 40.0))
     sso_137_inv = 0
@@ -2505,44 +2754,45 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
             g_k = 0.80 * np.cos(tau_k - (14.0 / 12.0) * math.pi) - 0.20 * np.cos(2.0 * (tau_k - (3.25 / 12.0) * math.pi))
             ll_diurnal_lon += 0.5 * _varpro_diurnal_ll(np.log1p(np.maximum(0.0, k4_v)), g_k)
 
-    # 3d) Dual-band Dicke Galactic synchrotron 23h 56m 04s sidereal drift scan via circular 30-deg GMST Voronoi slots
+    # 3d) 2D All-Sky Fibonacci-Sphere Galactic Synchrotron Tomography (solves lat, N/S hemisphere, and sidereal lon without satellites)
     gal_eps = [(float(e["utc"]), float(e["galactic_dicke"]["diff_db"])) for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict)]
     ll_gal_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
-    if len(gal_eps) >= 10 and (gal_eps[-1][0] - gal_eps[0][0]) >= 28800.0:
+    if len(gal_eps) >= 8 and (gal_eps[-1][0] - gal_eps[0][0]) >= 25200.0:
         sid_buckets: dict[int, list[tuple[float, float]]] = {}
         for tu_g, df_g in gal_eps:
             n_dg0 = (tu_g / 86400.0 + 2440587.5) - 2451545.0
             gmst_deg = (280.46061837 + 360.98564736629 * n_dg0) % 360.0
-            sid_buckets.setdefault(int(gmst_deg // 30.0), []).append((math.radians(gmst_deg), df_g))
-        if len(sid_buckets) >= 5:
+            sid_buckets.setdefault(int(gmst_deg // 15.0), []).append((math.radians(gmst_deg), df_g))
+        if len(sid_buckets) >= 6:
             gmst_sl = np.array(
-                [math.atan2(np.mean([ math.sin(x[0]) for x in sid_buckets[k] ]), np.mean([ math.cos(x[0]) for x in sid_buckets[k] ])) % (2.0 * math.pi) for k in sorted(sid_buckets)],
+                [math.atan2(np.mean([math.sin(x[0]) for x in sid_buckets[k]]), np.mean([math.cos(x[0]) for x in sid_buckets[k]])) % (2.0 * math.pi) for k in sorted(sid_buckets)],
                 dtype=np.float64,
             )
             y_gal = np.array([np.mean([x[1] for x in sid_buckets[k]]) for k in sorted(sid_buckets)], dtype=np.float64)
-            if float(np.max(y_gal) - np.min(y_gal)) >= 0.25:
-                ra_zen = gmst_sl[:, None] + np.radians(lons)[None, :]
-                r_gal_m = np.array([
-                    [-0.0548755604, -0.8734370902, -0.4838350155],
-                    [+0.4941094279, -0.4448296300, +0.7469822445],
-                    [-0.8676661490, -0.1980763734, +0.4559837762],
-                ])
-                abs_phi_ref = math.radians(float(leo_meta.get("best_abs_lat_deg", 40.0)))
-                for sgn_g, mask_rows in [(+1.0, lats >= 0.0), (-1.0, lats < 0.0)]:
-                    dec_z = sgn_g * abs_phi_ref
-                    ux = math.cos(dec_z) * np.cos(ra_zen)
-                    uy = math.cos(dec_z) * np.sin(ra_zen)
-                    uz = np.full_like(ux, math.sin(dec_z))
-                    gx = r_gal_m[0, 0] * ux + r_gal_m[0, 1] * uy + r_gal_m[0, 2] * uz
-                    gy = r_gal_m[1, 0] * ux + r_gal_m[1, 1] * uy + r_gal_m[1, 2] * uz
-                    gz = np.clip(r_gal_m[2, 0] * ux + r_gal_m[2, 1] * uy + r_gal_m[2, 2] * uz, -1.0, 1.0)
-                    l_gal = np.arctan2(gy, gx)
-                    g_synch = np.exp(-(gz * gz) / (2.0 * (0.28 ** 2))) * (1.0 + 0.65 * np.cos(l_gal) + 0.35 * np.cos(l_gal - math.radians(80.0)))
-                    ll_row = 0.5 * _varpro_diurnal_ll(y_gal, g_synch)
-                    ll_gal_2d[mask_rows, :] = ll_row[None, :]
+            if float(np.max(y_gal) - np.min(y_gal)) >= 0.22:
+                _, t_ant_map = _galactic_synchrotron_sky_map(lats)  # (641, 72)
+                ra_z = (gmst_sl[:, None] + np.radians(lons)[None, :]) % (2.0 * math.pi)
+                f_idx = ra_z * (72.0 / (2.0 * math.pi))
+                i0_g = np.floor(f_idx).astype(np.int32) % 72
+                i1_g = (i0_g + 1) % 72
+                fr_g = f_idx - np.floor(f_idx)
+                yg_c = y_gal - float(np.mean(y_gal))
+                ss_gal_2d = np.empty((len(lats), len(lons)), dtype=np.float64)
+                for r0 in range(0, len(lats), 64):
+                    tm_b = t_ant_map[r0 : r0 + 64]
+                    g_gb = np.log1p(0.85 * ((1.0 - fr_g)[None, :, :] * tm_b[:, i0_g] + fr_g[None, :, :] * tm_b[:, i1_g]))
+                    gc_gb = g_gb - np.mean(g_gb, axis=1, keepdims=True)
+                    vg_gb = np.sum(gc_gb * gc_gb, axis=1) + 1e-9
+                    bh_gb = np.maximum(0.0, np.sum(yg_c[None, :, None] * gc_gb, axis=1) / vg_gb)
+                    res_gb = yg_c[None, :, None] - bh_gb[:, None, :] * gc_gb
+                    ss_gal_2d[r0 : r0 + 64] = np.sum(res_gb * res_gb, axis=1)
+                sg_min = float(np.min(ss_gal_2d))
+                sig2_g = max(0.015, sg_min / max(1.0, float(len(y_gal) - 2)))
+                w_gal = 1.0 if len(valid_passes) < 2 else 0.5
+                ll_gal_2d = -0.5 * w_gal * (ss_gal_2d - sg_min) / sig2_g
 
     lat2, lon2 = lats[:, None], lons[None, :]
-    ll_tot = ll_lat_1d[:, None] + ll_j3_hemi[:, None] + ll_iono + ll_diurnal_lon[None, :] + ll_sso_2d + ll_gal_2d
+    ll_tot = ll_lat_1d[:, None] + ll_j3_hemi[:, None] + ll_iono + ll_met_2d + ll_diurnal_lon[None, :] + ll_sso_2d + ll_gal_2d
     post_global = np.exp(ll_tot - np.max(ll_tot))
     # Weight by spherical surface area element cos(lat) so polar grid cells are not over-weighted
     post_global *= np.maximum(np.cos(np.radians(lat2)), 1e-4)
@@ -2578,6 +2828,8 @@ def cmd_blind_coldstart(args: argparse.Namespace) -> None:
     top = conjugates[0]
 
     print(json.dumps({
+        "no_satellites": no_satellites,
+        "no_pilot": no_pilot,
         "leo_coplanar": leo_meta,
         "iono_epochs_used": len(iono_epochs),
         "meteor_50m_epochs": len(met_eps),
@@ -2674,7 +2926,9 @@ def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
     cl_int_s = max(2700.0, float(args.cluster_interval_hr) * 3600.0)
     cl_win_s = 2520.0  # 42-minute coplanar orbital window per scheduled plane
     f_leo = int(round(args.freq_mhz * 1e6))
-    last_ppm = float(args.ppm) if args.ppm is not None else 14.0
+    no_sats_camp = bool(getattr(args, "no_satellites", False))
+    nat_only_camp = bool(getattr(args, "natural_only", False))
+    last_ppm = float(args.ppm) if args.ppm is not None else 0.0
 
     next_hf_t = t_start
     cluster_idx = len({p.name.split("_")[1] for p in out_dir.glob("pass_c*_p*.json") if "_" in p.name})
@@ -2683,20 +2937,23 @@ def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
     cooldown_until = 0.0
     last_solve_t = 0.0
 
-    _log(f"Started coldstart-campaign hours={args.hours} hf_min={args.hf_interval_min} cl_hr={args.cluster_interval_hr}")
+    _log(f"Started coldstart-campaign hours={args.hours} hf_min={args.hf_interval_min} cl_hr={args.cluster_interval_hr} no_sats={no_sats_camp}")
 
     def _update_solution_and_status(force_solve: bool = False) -> None:
         nonlocal last_solve_t
-        pass_paths = sorted(out_dir.glob("pass_c*_p*.json"))
+        pass_paths = [] if no_sats_camp else sorted(out_dir.glob("pass_c*_p*.json"))
         now_s = time.time()
-        if len(pass_paths) >= 2 and hf_file.is_file() and (force_solve or (now_s - last_solve_t) >= 1800.0):
+        ready_to_solve = hf_file.is_file() and ((len(iono_epochs) >= 4) if no_sats_camp else (len(pass_paths) >= 2))
+        if ready_to_solve and (force_solve or (now_s - last_solve_t) >= 1800.0):
             try:
                 buf_s = io.StringIO()
                 with contextlib.redirect_stdout(buf_s):
                     cmd_blind_coldstart(argparse.Namespace(
                         survey_json=str(hf_file),
                         passes=[str(p) for p in pass_paths],
-                        natural_only=bool(getattr(args, "natural_only", False)),
+                        natural_only=nat_only_camp,
+                        no_satellites=no_sats_camp,
+                        no_pilot=bool(getattr(args, "no_pilot", False)),
                     ))
                 sol_obj = json.loads(buf_s.getvalue())
                 _atomic_write_json(sol_file, sol_obj)
@@ -2732,10 +2989,10 @@ def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
             break
         now = time.time()
 
-        # 1) Periodic 8-band upper-HF diurnal skywave sweep (passive SDR only)
+        # 1) Periodic 8-band upper-HF diurnal skywave + celestial sweep (passive receiver only)
         if now >= next_hf_t:
             try:
-                ep = _measure_hf_skywave_epoch()
+                ep = _measure_hf_skywave_epoch(include_satellites=(not no_sats_camp), natural_only=nat_only_camp)
                 iono_epochs.append(ep)
                 _atomic_write_json(hf_file, {"ionosphere_epochs": iono_epochs})
                 next_hf_t = max(now + 60.0, next_hf_t + hf_int_s)
@@ -2757,6 +3014,10 @@ def cmd_coldstart_campaign(args: argparse.Namespace) -> None:
                 if sdr_fail_streak >= 3 and (time.time() - last_usb_reset) >= 1800.0:
                     last_usb_reset = time.time()
                     _log(f"SDR failed {sdr_fail_streak} consecutive sweeps; restarting USB device: {_restart_rtl_usb_device()}")
+            continue
+
+        if no_sats_camp:
+            time.sleep(max(1.0, min(30.0, min(t_end, next_hf_t) - time.time())))
             continue
 
         # 2) Advance to next multi-plane orbital cluster window when current 42-min window closes or hits 3 passes
@@ -2924,51 +3185,117 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
             "hf_deaf_multiband": True,
             "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": False,
         },
+        {
+            "site": "Boulder_Equinox_ZeroSatellite_ZeroCrystal_PureNaturalSky",
+            "lat": 40.01, "lon": -105.27,
+            "t1": 1_710_921_600.0, "t2": 1_710_923_400.0, "t_aux": 1_710_964_800.0,
+            "no_satellites": True, "natural_only": True, "hf_active_24h": True,
+            "n_pearls": 0, "h_km": 780.0, "inc_deg": 86.4, "descending": False,
+        },
+        {
+            "site": "Hobart_PureGalacticAndMeteor_HFDeaf_ZeroSatellite_ZeroCrystal",
+            "lat": -42.88, "lon": 147.33,
+            "t1": 1_704_315_000.0, "t2": 1_704_316_800.0, "t_aux": 1_704_358_200.0,
+            "no_satellites": True, "natural_only": True, "hf_active_24h": False,
+            "n_pearls": 0, "h_km": 780.0, "inc_deg": 86.4, "descending": False,
+        },
+        {
+            "site": "Lisbon_CrystalFree_NoPilot_ThermalRamp_780km_11Pearls",
+            "lat": 38.72, "lon": -9.14,
+            "t1": 1_704_301_200.0, "t2": 1_704_303_000.0, "t_aux": 1_704_265_200.0,
+            "no_pilot": True, "thermal_drift_hz_s": 3.2, "uncal_offset_hz": 54_000.0,
+            "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": False,
+        },
     ]
+
+    lats_st = np.linspace(-80.0, 80.0, 641)
+    lst_grid_st, t_ant_map_st = _galactic_synchrotron_sky_map(lats_st)
 
     bench_results = []
     all_ok = ok_grav
     for c in cases:
-        a_orb = WGS84_A + c["h_km"] * 1000.0
-        n_b = math.sqrt(GM_EARTH / (a_orb ** 3))
-        inc_r = math.radians(c["inc_deg"])
-        ci_b = math.cos(inc_r)
-        gam_b = 0.5 * WGS84_J2 * ((WGS84_A / a_orb) ** 2)
-        om_syn = n_b * (1.0 + 3.0 * gam_b * (4.0 * ci_b * ci_b - 1.0))
-        raan_dot_syn = -3.0 * gam_b * n_b * ci_b
-        t_pearl = 2.0 * math.pi / om_syn / c["n_pearls"]
-        lat_r = math.radians(c["lat"])
-        lam0_s = math.asin(float(np.clip(math.tan(lat_r) / math.tan(inc_r), -0.96, 0.96)))
-        u0_s = math.atan2(
-            math.cos(lat_r) * math.cos(inc_r) * math.sin(lam0_s) + math.sin(lat_r) * math.sin(inc_r),
-            math.cos(lat_r) * math.cos(lam0_s),
-        )
-        u0_base = (math.pi - u0_s) if c["descending"] else u0_s
-        raan_base = (math.pi + lam0_s - 0.04) if c["descending"] else (-lam0_s + 0.04)
+        no_sats_c = bool(c.get("no_satellites", False))
+        no_pilot_c = bool(c.get("no_pilot", False))
+        nat_only_c = bool(c.get("natural_only", False))
         with tempfile.TemporaryDirectory(prefix="bf_st_") as td:
             pass_files = []
-            plane_starts = [(c["t1"], raan_base, u0_base)]
-            if "t_plane2" in c:
-                plane_starts.append((c["t_plane2"], raan_base + 0.03, u0_base + 0.17))
-            for p_idx, (t_p0, r_b_p, u_b_p) in enumerate(plane_starts):
-                for idx_m, m_slot in enumerate([0, 2, 5]):
-                    du = -m_slot * (2.0 * math.pi / c["n_pearls"])
-                    t_center_m = m_slot * t_pearl / max(0.85, 1.0 - ((OMEGA_EARTH - raan_dot_syn) * math.cos(inc_r)) / om_syn)
-                    t_rel = t_center_m + np.linspace(-75.0, 80.0, 38)
-                    fp, _ = eci_rotating_doppler(t_rel, u_b_p + du, r_b_p, c["h_km"], -1500.0 + 350.0 * idx_m - 220.0 * p_idx, f_ref, c["lat"], inc_deg=c["inc_deg"])
-                    pf = pathlib.Path(td) / f"p{p_idx}_{idx_m}.json"
-                    pf.write_text(json.dumps({
-                        "pilots": [{"t": t_p0, "ppm": 0.0}, {"t": t_p0 + 5000.0, "ppm": 0.0}],
-                        "bursts": [
-                            {"t": float(t_p0 + tv), "f_raw_hz": float(fv * ch_mult[k % 2] + rng.normal(0.0, 8.0))}
-                            for k, (tv, fv) in enumerate(zip(t_rel, fp))
-                        ],
-                    }), encoding="utf-8")
-                    pass_files.append(str(pf))
+            if not no_sats_c:
+                a_orb = WGS84_A + c["h_km"] * 1000.0
+                n_b = math.sqrt(GM_EARTH / (a_orb ** 3))
+                inc_r = math.radians(c["inc_deg"])
+                ci_b = math.cos(inc_r)
+                gam_b = 0.5 * WGS84_J2 * ((WGS84_A / a_orb) ** 2)
+                om_syn = n_b * (1.0 + 3.0 * gam_b * (4.0 * ci_b * ci_b - 1.0))
+                raan_dot_syn = -3.0 * gam_b * n_b * ci_b
+                t_pearl = 2.0 * math.pi / om_syn / c["n_pearls"]
+                lat_r = math.radians(c["lat"])
+                lam0_s = math.asin(float(np.clip(math.tan(lat_r) / math.tan(inc_r), -0.96, 0.96)))
+                u0_s = math.atan2(
+                    math.cos(lat_r) * math.cos(inc_r) * math.sin(lam0_s) + math.sin(lat_r) * math.sin(inc_r),
+                    math.cos(lat_r) * math.cos(lam0_s),
+                )
+                u0_base = (math.pi - u0_s) if c["descending"] else u0_s
+                raan_base = (math.pi + lam0_s - 0.04) if c["descending"] else (-lam0_s + 0.04)
+                plane_starts = [(c["t1"], raan_base, u0_base)]
+                if "t_plane2" in c:
+                    plane_starts.append((c["t_plane2"], raan_base + 0.03, u0_base + 0.17))
+                th_drift = float(c.get("thermal_drift_hz_s", 0.0))
+                uncal_df = float(c.get("uncal_offset_hz", 0.0))
+                for p_idx, (t_p0, r_b_p, u_b_p) in enumerate(plane_starts):
+                    for idx_m, m_slot in enumerate([0, 2, 5]):
+                        du = -m_slot * (2.0 * math.pi / c["n_pearls"])
+                        t_center_m = m_slot * t_pearl / max(0.85, 1.0 - ((OMEGA_EARTH - raan_dot_syn) * math.cos(inc_r)) / om_syn)
+                        t_rel = t_center_m + np.linspace(-75.0, 80.0, 38)
+                        fp, _ = eci_rotating_doppler(t_rel, u_b_p + du, r_b_p, c["h_km"], -1500.0 + uncal_df + 350.0 * idx_m - 220.0 * p_idx, f_ref, c["lat"], inc_deg=c["inc_deg"])
+                        fp_drifted = fp + th_drift * (t_rel - float(np.mean(t_rel)))
+                        pf = pathlib.Path(td) / f"p{p_idx}_{idx_m}.json"
+                        pf.write_text(json.dumps({
+                            "pilots": ([] if no_pilot_c else [{"t": t_p0, "ppm": 0.0}, {"t": t_p0 + 5000.0, "ppm": 0.0}]),
+                            "bursts": [
+                                {"t": float(t_p0 + tv), "f_raw_hz": float(fv * ch_mult[k % 2] + rng.normal(0.0, 8.0))}
+                                for k, (tv, fv) in enumerate(zip(t_rel, fp_drifted))
+                            ],
+                        }), encoding="utf-8")
+                        pass_files.append(str(pf))
             sf = pathlib.Path(td) / "survey.json"
-            if c.get("hf_deaf_multiband"):
-                # Simulate indoor 5-inch whip completely deaf to 24.8-35.5 MHz shortwave across 14 hours,
-                # relying on 50.3 MHz meteor scatter + 1,090 MHz zero-bit pulse-rate diurnal curve + LEO passes!
+            if no_sats_c:
+                # Synthesize 24h pure natural sky survey (zero satellites, zero 1,090 MHz, arbitrary uncalibrated crystal)
+                ep_list = []
+                i_lat_st = int(np.argmin(np.abs(lats_st - c["lat"])))
+                sl_st = math.sin(math.radians(c["lat"]))
+                cl_st = math.cos(math.radians(c["lat"]))
+                for k_hr in range(0, 24, 2 if c.get("hf_active_24h") else 1):
+                    ts_e = c["t1"] + k_hr * 3600.0
+                    n_d = (ts_e / 86400.0 + 2440587.5) - 2451545.0
+                    ml = math.radians((280.460 + 0.9856474 * n_d) % 360.0)
+                    mg = math.radians((357.528 + 0.9856003 * n_d) % 360.0)
+                    lam_s = ml + math.radians(1.915 * math.sin(mg) + 0.020 * math.sin(2.0 * mg))
+                    eps_s = math.radians(23.439 - 0.0000004 * n_d)
+                    ra_s = math.atan2(math.cos(eps_s) * math.sin(lam_s), math.cos(lam_s))
+                    gmst_r = math.radians((280.46061837 + 360.98564736629 * n_d) % 360.0)
+                    tau_loc = gmst_r + math.radians(c["lon"]) - ra_s + math.pi
+                    s_ds = math.sin(eps_s) * math.sin(lam_s)
+                    c_ds = math.sqrt(max(0.0, 1.0 - s_ds * s_ds))
+                    s_da = -math.sin(eps_s) * math.cos(lam_s)
+                    c_da = math.sqrt(max(0.0, 1.0 - s_da * s_da))
+                    sh_a = max(0.0, sl_st * s_da + cl_st * c_da * math.cos(tau_loc - 0.5 * math.pi))
+                    sh_s = max(0.0, sl_st * s_ds + cl_st * c_ds * math.cos(tau_loc - math.pi))
+                    m50 = int(rng.poisson(max(0.3, 1.2 + 9.5 * (0.72 * sh_a + 0.28 * sh_s))))
+                    lst_loc = (gmst_r + math.radians(c["lon"])) % (2.0 * math.pi)
+                    t_gal = float(np.interp(lst_loc, lst_grid_st, t_ant_map_st[i_lat_st], period=2.0 * math.pi))
+                    diff_gal = 10.0 * math.log10(1.0 + 0.85 * t_gal) - 10.8 + float(rng.normal(0.0, 0.07))
+                    if c.get("hf_active_24h"):
+                        bands_e = _synth_chapman_epoch(ts_e, c["lat"], c["lon"])["bands"]
+                    else:
+                        bands_e = [{"f_mhz": fm, "floor_db": 55.0, "pll_locked": True, "p95_excess_db": 0.45, "p99_excess_db": 0.75, "bins_above_6db": 0} for fm in band_grid]
+                    ep_list.append({
+                        "utc": ts_e,
+                        "bands": bands_e,
+                        "vhf_meteor_50m": {"ping_frames_6db": m50, "max_ping_db": 8.2},
+                        "galactic_dicke": {"fl_49_db": round(56.0 + diff_gal, 3), "fl_446_db": 56.0, "diff_db": round(diff_gal, 3)},
+                    })
+                sf.write_text(json.dumps({"ionosphere_epochs": ep_list}), encoding="utf-8")
+            elif c.get("hf_deaf_multiband"):
                 ep_list = []
                 for k_hr in range(20):
                     ts_e = c["t1"] + k_hr * 3600.0
@@ -3003,20 +3330,33 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
                 }), encoding="utf-8")
             buf_out = io.StringIO()
             with contextlib.redirect_stdout(buf_out):
-                cmd_blind_coldstart(argparse.Namespace(survey_json=str(sf), passes=pass_files, natural_only=False))
+                cmd_blind_coldstart(argparse.Namespace(
+                    survey_json=str(sf),
+                    passes=pass_files,
+                    natural_only=nat_only_c,
+                    no_satellites=no_sats_c,
+                    no_pilot=no_pilot_c,
+                ))
             bc = json.loads(buf_out.getvalue())
 
         dlon = abs(((bc["map_lon_deg"] - c["lon"] + 180.0) % 360.0) - 180.0)
         dlat = abs(bc["map_lat_deg"] - c["lat"])
-        exp_cl = 2 if "t_plane2" in c else 1
-        hemi_req = 0.55 if c.get("hf_deaf_multiband") else 0.95
-        case_ok = (
-            (bc["leo_coplanar"]["fitted_n_pearls"] == c["n_pearls"])
-            and (bc["leo_coplanar"]["clusters_used"] == exp_cl)
-            and (dlat <= (1.5 if exp_cl == 2 else 2.5))
-            and (dlon <= 7.5)
-            and (bc["hemisphere_probability"] >= hemi_req)
-        )
+        if no_sats_c:
+            lat_tol = 3.0 if c.get("hf_active_24h") else 4.5
+            lon_tol = 4.5 if c.get("hf_active_24h") else 5.5
+            case_ok = (bc["leo_coplanar"]["clusters_used"] == 0) and (dlat <= lat_tol) and (dlon <= lon_tol) and (bc["hemisphere_probability"] >= 0.98)
+            rec_orb = [0, 0.0, 0.0]
+        else:
+            exp_cl = 2 if "t_plane2" in c else 1
+            hemi_req = 0.55 if c.get("hf_deaf_multiband") else 0.95
+            case_ok = (
+                (bc["leo_coplanar"]["fitted_n_pearls"] == c["n_pearls"])
+                and (bc["leo_coplanar"]["clusters_used"] == exp_cl)
+                and (dlat <= (1.5 if exp_cl == 2 else 2.5))
+                and (dlon <= 7.5)
+                and (bc["hemisphere_probability"] >= hemi_req)
+            )
+            rec_orb = [bc["leo_coplanar"]["fitted_n_pearls"], bc["leo_coplanar"]["fitted_h_km"], bc["leo_coplanar"]["fitted_inc_deg"]]
         all_ok = all_ok and case_ok
         bench_results.append({
             "site": c["site"],
@@ -3024,7 +3364,7 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
             "map_lat_lon": [bc["map_lat_deg"], bc["map_lon_deg"]],
             "clusters_used": bc["leo_coplanar"]["clusters_used"],
             "hemisphere_probability": bc["hemisphere_probability"],
-            "recovered_pearls_h_inc": [bc["leo_coplanar"]["fitted_n_pearls"], bc["leo_coplanar"]["fitted_h_km"], bc["leo_coplanar"]["fitted_inc_deg"]],
+            "recovered_pearls_h_inc": rec_orb,
             "ok": bool(case_ok),
         })
 
@@ -3052,14 +3392,23 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--port", default=None, help="Optional Flipper serial port override")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_st = sub.add_parser("selftest", help="Run hardware-free 3-continent verification of Keplerian gravimetry and zero-geography blind cold-start.")
+    p_st = sub.add_parser("selftest", help="Run hardware-free 9-site verification of satellite-free sky navigation, crystal-free Doppler, and gravimetry.")
     p_st.set_defaults(func=cmd_selftest)
+
+    p_hp = sub.add_parser("hi-pilot", help="Measure absolute receiver ppm offset directly off Galactic 1,420.4058 MHz neutral hydrogen.")
+    p_hp.add_argument("--lat", type=float, default=None, help="Optional observer latitude for LSR radial velocity correction")
+    p_hp.add_argument("--lon", type=float, default=None, help="Optional observer longitude for LSR radial velocity correction")
+    p_hp.add_argument("--cycles", type=int, default=12)
+    p_hp.add_argument("--dwell", type=float, default=2.0)
+    p_hp.add_argument("--throw-khz", type=float, default=560.0)
+    p_hp.add_argument("--gain", type=float, default=49.6)
+    p_hp.set_defaults(func=cmd_hi_pilot)
 
     p_pi = sub.add_parser("pilot", help="Measure Flipper sub-GHz harmonic crystal calibration tone.")
     p_pi.add_argument("--allow-tx", action="store_true")
     p_pi.set_defaults(func=cmd_pilot)
 
-    p_la = sub.add_parser("leo-arc", help="Capture Flipper-calibrated LEO L-band Doppler arc.")
+    p_la = sub.add_parser("leo-arc", help="Capture LEO L-band Doppler arc (optional --allow-tx pilot or crystal-free).")
     p_la.add_argument("--freq-mhz", type=float, default=1626.25, help="Center frequency in MHz (default: 1626.25)")
     p_la.add_argument("--segments", type=int, default=3)
     p_la.add_argument("--seg-seconds", type=float, default=45.0)
@@ -3073,24 +3422,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_fo = sub.add_parser("fit-orbit", help="Run spherical & rotating-Earth Keplerian orbital inversion on saved burst JSON.")
     p_fo.add_argument("json_file")
     p_fo.add_argument("--lat", type=float, required=True)
+    p_fo.add_argument("--no-pilot", action="store_true", help="Ignore stored crystal pilot measurements and solve crystal-free")
     p_fo.set_defaults(func=cmd_fit_orbit)
 
-    p_cs = sub.add_parser("coldstart-survey", help="Record bracketed 26-34 MHz F2 skywave ionization epochs and a calibrated LEO Doppler pass.")
+    p_cs = sub.add_parser("coldstart-survey", help="Record bracketed F2 skywave, meteor, and Galactic epochs plus an optional LEO pass.")
     p_cs.add_argument("--out", required=True)
     p_cs.add_argument("--freq-mhz", type=float, default=1626.25, help="LEO pass center frequency in MHz (default: 1626.25)")
     p_cs.add_argument("--segments", type=int, default=2)
     p_cs.add_argument("--seg-seconds", type=float, default=45.0)
     p_cs.add_argument("--allow-tx", action="store_true")
     p_cs.add_argument("--ppm", type=float, default=None)
+    p_cs.add_argument("--no-satellites", action="store_true", help="Record natural ionospheric, meteor, and Galactic observables only")
+    p_cs.add_argument("--natural-only", action="store_true", help="Skip 1,090 MHz secondary radar scan")
     p_cs.set_defaults(func=cmd_coldstart_survey)
 
     p_bc = sub.add_parser("blind-coldstart", help="Almanac-free, geographic-data-free, zero-bit whole-Earth cold-start locator.")
     p_bc.add_argument("--survey-json", required=True)
     p_bc.add_argument("--passes", nargs="*", default=[])
-    p_bc.add_argument("--natural-only", action="store_true", help="Use ionospheric, meteor, and orbital observables only (exclude 1,090 MHz envelope rate)")
+    p_bc.add_argument("--no-satellites", action="store_true", help="Solve purely from ionospheric, meteoric, Galactic, and diurnal sky observables")
+    p_bc.add_argument("--no-pilot", action="store_true", help="Ignore crystal pilot tones and project out linear oscillator thermal drift")
+    p_bc.add_argument("--natural-only", action="store_true", help="Exclude 1,090 MHz secondary radar channel")
     p_bc.set_defaults(func=cmd_blind_coldstart)
 
-    p_cc = sub.add_parser("coldstart-campaign", help="Run an autonomous multi-hour / 24-hour diurnal HF/VHF/L-band and multi-plane LEO campaign.")
+    p_cc = sub.add_parser("coldstart-campaign", help="Run an autonomous multi-hour / 24-hour sky-noise, ionospheric, and optional LEO campaign.")
     p_cc.add_argument("--out-dir", required=True)
     p_cc.add_argument("--hours", type=float, default=24.0)
     p_cc.add_argument("--hf-interval-min", type=float, default=30.0)
@@ -3101,6 +3455,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cc.add_argument("--allow-tx", action="store_true")
     p_cc.add_argument("--ppm", type=float, default=None)
     p_cc.add_argument("--serial-lock-dir", default=None)
+    p_cc.add_argument("--no-satellites", action="store_true", help="Run purely passive skywave, meteor, and Galactic campaign with zero satellite scans")
+    p_cc.add_argument("--no-pilot", action="store_true", help="Solve orbital passes in crystal-free drift-projected mode")
     p_cc.add_argument("--natural-only", action="store_true")
     p_cc.set_defaults(func=cmd_coldstart_campaign)
 
