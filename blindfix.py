@@ -22,6 +22,7 @@ Commands:
     python blindfix.py blind-tectonic --stations lat,lon,epochs.json ...
     python blindfix.py blind-sprites --paths tx_lat,tx_lon,rx_lat,rx_lon,path.json ...
     python blindfix.py blind-grid --stations lat,lon,iq_or_json ... [--rate-hz 48000]
+    python blindfix.py blind-haloscope [--stations lat,lon,iq_or_uri ... | --stations-file nodes.txt | --modes-only]
     python blindfix.py hi-pilot [--lat <deg> --lon <deg>] --cycles 12
     python blindfix.py pilot --allow-tx
     python blindfix.py leo-arc --segments 3 --seg-seconds 45 [--allow-tx] --out pass1.json
@@ -42,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import contextlib
 import datetime
 import gzip
@@ -84,6 +86,26 @@ MEAN_EARTH_R_KM = 6_371.0
 THERMOSPHERE_EUV_KM = 160.0
 F2_PEAK_KM = 290.0
 NEUTRAL_SCALE_H_KM = 55.0
+
+# Universal CODATA SI & Standard Halo Model constants for planetary cavity / transducer haloscopy
+E_CHARGE = 1.602176634e-19
+HBAR_J_S = 1.054571817e-34
+K_BOLTZ = 1.380649e-23
+M_ELECTRON = 9.1093837015e-31
+M_PROTON = 1.67262192369e-27
+M_ION_OPLUS = 16.0 * M_PROTON
+MU0_SI = 1.25663706212e-6
+EPS0_SI = 1.0 / (MU0_SI * C_MPS * C_MPS)
+ETA0_OHM = MU0_SI * C_MPS
+HBAR_EV_S = HBAR_J_S / E_CHARGE
+HBARC_GEV_M = HBAR_J_S * C_MPS / (E_CHARGE * 1.0e9)
+PE2_PER_DENSITY = (E_CHARGE ** 2) / (M_ELECTRON * EPS0_SI * C_MPS * C_MPS)
+RHO_HALO_GEV_CM3 = 0.45
+RHO_HALO_J_M3 = RHO_HALO_GEV_CM3 * 1.0e9 * E_CHARGE * 1.0e6
+Q_HALO = 1.0e6
+POLARIZATION_RMS = math.sqrt(1.0 / 3.0)
+B_HALO_T = math.sqrt(2.0 * RHO_HALO_J_M3 * MU0_SI)
+KAPPA_PER_G = math.sqrt(2.0 * RHO_HALO_GEV_CM3 * ((HBARC_GEV_M * 100.0) ** 3)) / HBARC_GEV_M
 
 FLIPPER_VID = 0x0483
 FLIPPER_PID = 0x5740
@@ -3579,98 +3601,125 @@ def _http_get_bytes(url: str, timeout: float = 20.0) -> bytes:
 
 
 def capture_kiwisdr_iq(host: str, port: int, freq_khz: float, seconds: float) -> tuple[np.ndarray, float, float]:
-    """Stream raw 12 kHz stereo int16 IQ directly from a public KiwiSDR WebSocket endpoint."""
+    """Stream GPSDO-nanosecond-aligned 12 kHz complex IQ directly from a public KiwiSDR WebSocket endpoint."""
     ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
     ts_tag = int(time.time())
     path = f"/kiwi/{ts_tag}/SND"
-    with socket.create_connection((host, int(port)), timeout=12.0) as sock:
-        sock.settimeout(10.0)
+    with socket.create_connection((host, int(port)), timeout=10.0) as sock:
+        sock.settimeout(8.0)
         hs = (
             f"GET {path} HTTP/1.1\r\n"
             f"Host: {host}:{port}\r\n"
+            f"Origin: http://{host}:{port}\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {ws_key}\r\n"
             "Sec-WebSocket-Version: 13\r\n\r\n"
         )
         sock.sendall(hs.encode("ascii"))
-        hdr = b""
-        while b"\r\n\r\n" not in hdr:
-            ch = sock.recv(1024)
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            ch = sock.recv(4096)
             if not ch:
                 raise RuntimeError(f"KiwiSDR handshake closed by {host}:{port}")
-            hdr += ch
+            buf.extend(ch)
+        del buf[: buf.index(b"\r\n\r\n") + 4]
 
-        def _ws_send_text(msg: str) -> None:
-            mb = msg.encode("ascii")
-            mask = os.urandom(4)
-            ln = len(mb)
-            head = bytearray([0x81])
-            if ln < 126:
-                head.append(0x80 | ln)
-            else:
-                head.append(0x80 | 126)
-                head.extend(struct.pack(">H", ln))
-            head.extend(mask)
-            masked = bytes(b ^ mask[i & 3] for i, b in enumerate(mb))
-            sock.sendall(bytes(head) + masked)
-
-        for cmd_s in (
-            "SET auth t=kiwi p=",
-            "SET AR OK in=12000 out=44100",
-            f"SET mod=iq low_cut=-5000 high_cut=5000 freq={freq_khz:.3f}",
-            "SET agc=0 hang=0 thresh=-100 slope=0 decay=1000 manGain=50",
-            "SET compression=0",
-        ):
-            _ws_send_text(cmd_s)
-
-        def _recv_exact(n_bytes: int) -> bytes:
-            buf = bytearray()
+        def _rx_bytes(n_bytes: int) -> bytes:
             while len(buf) < n_bytes:
-                c = sock.recv(n_bytes - len(buf))
+                c = sock.recv(max(4096, n_bytes - len(buf)))
                 if not c:
                     raise EOFError("KiwiSDR stream ended early")
                 buf.extend(c)
-            return bytes(buf)
+            out = bytes(buf[:n_bytes])
+            del buf[:n_bytes]
+            return out
 
-        rate_hz = 12_000.0
-        target_samps = int(round(seconds * rate_hz))
+        def _ws_send_bin(msg: str) -> None:
+            mb = msg.encode("ascii")
+            mask = os.urandom(4)
+            ln = len(mb)
+            head = bytearray([0x82, 0x80 | ln]) if ln < 126 else bytearray([0x82, 0x80 | 126]) + struct.pack(">H", ln)
+            sock.sendall(bytes(head) + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(mb)))
+
+        _ws_send_bin("SET auth t=kiwi p=#")
+        sr_exact: float | None = None
         iq_chunks: list[np.ndarray] = []
+        pkt_gps: list[tuple[int, float]] = []
         n_got = 0
-        t_start = time.time()
-        t_deadline = t_start + seconds + 15.0
-        while n_got < target_samps and time.time() < t_deadline:
-            b0, b1 = _recv_exact(2)
+        t_wall_start = time.time()
+        t_deadline = t_wall_start + seconds + 12.0
+        while (sr_exact is None or n_got < int(round((seconds + 1.0) * sr_exact))) and time.time() < t_deadline:
+            b0, b1 = _rx_bytes(2)
             opcode = b0 & 0x0F
             plen = b1 & 0x7F
             if plen == 126:
-                plen = struct.unpack(">H", _recv_exact(2))[0]
+                plen = struct.unpack(">H", _rx_bytes(2))[0]
             elif plen == 127:
-                plen = struct.unpack(">Q", _recv_exact(8))[0]
-            if b1 & 0x80:
-                mk = _recv_exact(4)
-                pl = bytes(x ^ mk[i & 3] for i, x in enumerate(_recv_exact(plen)))
-            else:
-                pl = _recv_exact(plen)
+                plen = struct.unpack(">Q", _rx_bytes(8))[0]
+            mk = _rx_bytes(4) if (b1 & 0x80) else None
+            pl = _rx_bytes(plen)
+            if mk is not None:
+                pl = bytes(x ^ mk[i & 3] for i, x in enumerate(pl))
             if opcode == 0x08:
                 break
-            if opcode == 0x02 and pl[:3] == b"SND" and len(pl) > 20:
-                flags = pl[3]
-                off = 20 if (flags & 0x10) else 10
+            if pl[:3] == b"MSG":
+                txt = pl[4:].decode("utf-8", errors="replace")
+                if "too_busy=1" in txt or "badp=1" in txt:
+                    raise RuntimeError(f"KiwiSDR {host}:{port} busy or restricted")
+                if sr_exact is None and "sample_rate=" in txt:
+                    for tok in txt.split():
+                        if tok.startswith("sample_rate="):
+                            sr_exact = float(tok.split("=", 1)[1])
+                            break
+                    if sr_exact is not None:
+                        r_in = int(round(sr_exact))
+                        for cmd_s in (
+                            f"SET AR OK in={r_in} out=44100",
+                            f"SET mod=iq low_cut=-5000 high_cut=5000 freq={freq_khz:.3f}",
+                            "SET agc=0 hang=0 thresh=-100 slope=0 decay=1000 manGain=50",
+                            "SET compression=0",
+                            "SET squelch=0 max=0",
+                        ):
+                            _ws_send_bin(cmd_s)
+            elif pl[:3] == b"SND" and len(pl) > 20:
+                has_gps_hdr = (len(pl) >= 2068) and ((len(pl) - 20) % 4 == 0)
+                off = 20 if has_gps_hdr else 10
+                if has_gps_hdr:
+                    gps_sol, _, gs, gns = struct.unpack("<BBII", pl[10:20])
+                    if gs > 0 and gps_sol < 200:
+                        pkt_gps.append((n_got, float(gs) + float(gns) * 1.0e-9))
                 pcm = pl[off:]
                 n_pairs = len(pcm) // 4
                 if n_pairs > 0:
-                    s16 = np.frombuffer(pcm[: n_pairs * 4], dtype=">i2").astype(np.float32)
+                    s16 = np.frombuffer(pcm[: n_pairs * 4], dtype=">i2").astype(np.float64)
                     iq_c = s16[0::2] + 1j * s16[1::2]
                     iq_chunks.append(iq_c)
                     n_got += len(iq_c)
-            if len(iq_chunks) % 25 == 1:
-                _ws_send_text("SET keepalive")
+                if len(iq_chunks) % 25 == 0:
+                    _ws_send_bin("SET keepalive")
     if not iq_chunks:
         raise RuntimeError(f"No IQ frames received from KiwiSDR {host}:{port}")
-    iq_out = np.concatenate(iq_chunks)[:target_samps]
-    iq_out -= np.mean(iq_out)
-    return iq_out, rate_hz, t_start
+    iq_raw = np.concatenate(iq_chunks)
+    iq_raw -= np.mean(iq_raw)
+    rate_nom = 12_000.0
+    if len(pkt_gps) >= 8:
+        ks_p = np.array([p[0] for p in pkt_gps], dtype=np.float64)
+        ts_p = np.array([p[1] for p in pkt_gps], dtype=np.float64)
+        slp, t_gps0 = np.polyfit(ks_p, ts_p, 1)
+        sr_gps = 1.0 / float(slp)
+        if 11980.0 <= sr_gps <= 12020.0:
+            # Convert GPS seconds-of-week to Unix UTC (GPS epoch 315964800 + integer week - 18s leap offset)
+            gps_now = time.time() - 315_964_800.0 + 18.0
+            week_base_unix = math.floor((gps_now - float(t_gps0)) / 604_800.0 + 0.5) * 604_800.0 + 315_964_800.0 - 18.0
+            t_utc0 = week_base_unix + float(t_gps0)
+            n_out = min(int(round(seconds * rate_nom)), int(math.floor((len(iq_raw) - 1) * (rate_nom / sr_gps))))
+            idx_f = (np.arange(n_out, dtype=np.float64) / rate_nom) * sr_gps
+            x_idx = np.arange(len(iq_raw), dtype=np.float64)
+            iq_sync = np.interp(idx_f, x_idx, np.real(iq_raw)) + 1j * np.interp(idx_f, x_idx, np.imag(iq_raw))
+            return iq_sync.astype(np.complex64), rate_nom, t_utc0
+    sr_use = sr_exact if sr_exact is not None else rate_nom
+    return iq_raw[: int(round(seconds * sr_use))].astype(np.complex64), sr_use, t_wall_start
 
 
 def capture_spyserver_iq(host: str, port: int, freq_hz: int, seconds: float) -> tuple[np.ndarray, float, float]:
@@ -5376,6 +5425,728 @@ def cmd_blind_grid(args: argparse.Namespace) -> None:
     }, indent=2))
 
 
+def build_vsh_quadrature(l_max: int) -> dict:
+    """Exact Gauss-Legendre x uniform-azimuth real orthonormal scalar and vector spherical harmonics."""
+    n_th = 2 * l_max + 8
+    n_ph = 4 * l_max + 10
+    xg, wg_1d = np.polynomial.legendre.leggauss(n_th)
+    x_th, w_th = xg[::-1], wg_1d[::-1]
+    s_th = np.sqrt(np.maximum(1e-30, 1.0 - x_th * x_th))
+    phi = (2.0 * math.pi / n_ph) * np.arange(n_ph, dtype=np.float64)
+    w_omega = (w_th[:, None] * np.full((1, n_ph), 2.0 * math.pi / float(n_ph))).ravel()
+
+    p_lm = np.zeros((l_max + 1, l_max + 1, n_th), dtype=np.float64)
+    dp_lm = np.zeros((l_max + 1, l_max + 1, n_th), dtype=np.float64)
+    p_lm[0, 0] = math.sqrt(1.0 / (4.0 * math.pi))
+    for m in range(1, l_max + 1):
+        p_lm[m, m] = -math.sqrt((2.0 * m + 1.0) / (2.0 * m)) * s_th * p_lm[m - 1, m - 1]
+    for m in range(0, l_max):
+        p_lm[m + 1, m] = math.sqrt(2.0 * m + 3.0) * x_th * p_lm[m, m]
+        for l in range(m + 2, l_max + 1):
+            c1 = math.sqrt(((2.0 * l - 1.0) * (2.0 * l + 1.0)) / ((l - m) * (l + m)))
+            c2 = math.sqrt(((2.0 * l + 1.0) * (l + m - 1.0) * (l - m - 1.0)) / ((2.0 * l - 3.0) * (l - m) * (l + m)))
+            p_lm[l, m] = c1 * x_th * p_lm[l - 1, m] - c2 * p_lm[l - 2, m]
+    for l in range(1, l_max + 1):
+        for m in range(0, l + 1):
+            prev = math.sqrt(((2.0 * l + 1.0) * (l * l - m * m)) / (2.0 * l - 1.0)) * p_lm[l - 1, m] if l > m else 0.0
+            dp_lm[l, m] = (l * x_th * p_lm[l, m] - prev) / s_th
+
+    ct, st = x_th[:, None], s_th[:, None]
+    cp, sp_a = np.cos(phi)[None, :], np.sin(phi)[None, :]
+    e_r = np.stack([(st * cp).ravel(), (st * sp_a).ravel(), np.broadcast_to(ct, (n_th, n_ph)).ravel()], axis=0)
+    e_th = np.stack([(ct * cp).ravel(), (ct * sp_a).ravel(), (-st * np.ones_like(cp)).ravel()], axis=0)
+    e_ph = np.stack([(-np.ones_like(ct) * sp_a).ravel(), (np.ones_like(ct) * cp).ravel(), np.zeros(n_th * n_ph)], axis=0)
+
+    y_list, psi_list, phi_vsh_list, l_vec = [], [], [], []
+    for l in range(0, l_max + 1):
+        for m in range(-l, l + 1):
+            am = abs(m)
+            pl, dpl = p_lm[l, am][:, None], dp_lm[l, am][:, None]
+            if m == 0:
+                ang, dang, fac = np.ones((1, n_ph)), np.zeros((1, n_ph)), 1.0
+            elif m > 0:
+                ang, dang, fac = np.cos(am * phi)[None, :], -am * np.sin(am * phi)[None, :], math.sqrt(2.0)
+            else:
+                ang, dang, fac = np.sin(am * phi)[None, :], am * np.cos(am * phi)[None, :], math.sqrt(2.0)
+            y_list.append((fac * pl * ang).ravel())
+            if l >= 1:
+                inv_ll = 1.0 / math.sqrt(l * (l + 1.0))
+                g_th = (fac * dpl * ang).ravel() * inv_ll
+                g_ph = (fac * (pl / s_th[:, None]) * dang).ravel() * inv_ll
+                psi_list.append(g_th[None, :] * e_th + g_ph[None, :] * e_ph)
+                phi_vsh_list.append(-g_ph[None, :] * e_th + g_th[None, :] * e_ph)
+                l_vec.append(l)
+
+    return {
+        "lats_deg": np.degrees(np.arcsin(np.clip(x_th, -1.0, 1.0))),
+        "lons_deg": ((np.degrees(phi) + 180.0) % 360.0) - 180.0,
+        "w_omega": w_omega,
+        "e_r": e_r,
+        "Y": np.array(y_list, dtype=np.float64),
+        "Psi": np.array(psi_list, dtype=np.float64),
+        "Phi": np.array(phi_vsh_list, dtype=np.float64),
+        "sqrt_ll": np.sqrt(np.array(l_vec, dtype=np.float64) * (np.array(l_vec, dtype=np.float64) + 1.0)),
+    }
+
+
+class PlanetaryShell:
+    """3D spherical-shell electromagnetic cavity and solar-asymmetric Chapman magnetoplasma transducer."""
+
+    def __init__(
+        self,
+        unix_ts: float = 1_704_329_400.0,
+        r_inner_m: float = MEAN_EARTH_R_KM * 1000.0,
+        top_km: float = 420.0,
+        cells: int = 20,
+        l_max: int = 3,
+        b_equator_t: float = 3.05e-5,
+        dipole_tilt_deg: float = 11.5,
+        dipole_lon_deg: float = -72.6,
+        surface_sigma_sm: float = 1.2,
+    ):
+        self.unix_ts = float(unix_ts)
+        self.r_inner = float(r_inner_m)
+        self.h_m = float(top_km) * 1000.0
+        self.cells = int(cells)
+        self.l_max = int(l_max)
+        self.hr = self.h_m / float(cells)
+        self.rc = self.r_inner + self.hr * (np.arange(cells, dtype=np.float64) + 0.5)
+        self.surface_sigma = float(surface_sigma_sm)
+        self.vsh = build_vsh_quadrature(self.l_max)
+
+        tilt_r, dlon_r = math.radians(dipole_tilt_deg), math.radians(dipole_lon_deg)
+        m_hat = np.array([math.sin(tilt_r) * math.cos(dlon_r), math.sin(tilt_r) * math.sin(dlon_r), math.cos(tilt_r)])
+        e_r = self.vsh["e_r"]
+        b_dir_raw = 3.0 * (m_hat @ e_r)[None, :] * e_r - m_hat[:, None]
+        b_norm = np.maximum(1e-30, np.linalg.norm(b_dir_raw, axis=0))
+        self.b_unit = b_dir_raw / b_norm[None, :]
+        self.b_surf_mag = float(b_equator_t) * b_norm
+
+        muf_grid, _, _ = chapman_muf_grid(self.unix_ts, self.vsh["lats_deg"], self.vsh["lons_deg"])
+        f_of2_hz = (muf_grid.ravel() / 3.15) * 1.0e6
+        ne_f2_peak_q = ((2.0 * math.pi * f_of2_hz / C_MPS) ** 2) / PE2_PER_DENSITY
+        self.ne_peak_ref = max(1.0, float(np.max(ne_f2_peak_q)))
+
+        n_q = len(self.vsh["w_omega"])
+        self.shape_cq = np.zeros((cells, n_q), dtype=np.float64)
+        self.nu_en_c = np.zeros(cells, dtype=np.float64)
+        for c, rc_v in enumerate(self.rc):
+            z_km = (rc_v - self.r_inner) / 1000.0
+            self.nu_en_c[c] = 1.2e7 * math.exp(-(z_km - 65.0) / 7.8) if z_km < 160.0 else 150.0
+            if z_km >= 62.0:
+                xi = (z_km - F2_PEAK_KM) / NEUTRAL_SCALE_H_KM
+                chap_z = math.exp(0.5 * (1.0 - xi - math.exp(-xi)))
+                e_sh = 0.08 * math.exp(-0.5 * (((z_km - 110.0) / 14.0) ** 2))
+                self.shape_cq[c] = ((chap_z + e_sh) * ne_f2_peak_q) / self.ne_peak_ref
+
+        w_om = self.vsh["w_omega"]
+        vol, b2_int = 0.0, 0.0
+        for rc_v in self.rc:
+            dv_q = (rc_v * rc_v * self.hr) * w_om
+            vol += float(np.sum(dv_q))
+            b2_int += float(np.sum(((self.b_surf_mag * ((self.r_inner / rc_v) ** 3)) ** 2) * dv_q))
+        self.volume = vol
+        self.rms_field = math.sqrt(b2_int / max(1.0, vol))
+
+
+def haloscope_noise_field(f_hz: np.ndarray | float, q_val: np.ndarray | float, temp_k: np.ndarray | float, seconds: float):
+    """Peak mode amplitude of unit volume-norm in mass at SNR=1: g^2 (rho/m) B^2 V C Q / 4 = k_B T sqrt(df / t)."""
+    dens = MU0_SI * K_BOLTZ * np.asarray(temp_k, dtype=np.float64) / (math.pi ** 3)
+    f_a = np.asarray(f_hz, dtype=np.float64)
+    return 2.0 * math.pi * np.sqrt(dens * np.asarray(q_val, dtype=np.float64) / f_a) * ((f_a / Q_HALO) ** 0.25) / (float(seconds) ** 0.25)
+
+
+def _solve_generalized_low_modes(mat_a: np.ndarray, mat_m: np.ndarray, k_min2: float, count: int) -> tuple[np.ndarray, np.ndarray]:
+    """Solve A v = k^2 M v for the lowest physical modes above k_min2 (exact Cholesky eigh for N <= 1600, sparse shift-invert above)."""
+    n_dof = mat_a.shape[0]
+    if n_dof <= 1600:
+        l_ch = np.linalg.cholesky(mat_m)
+        l_inv = np.linalg.solve(l_ch, np.eye(n_dof, dtype=np.float64))
+        sym = 0.5 * ((l_inv @ mat_a @ l_inv.T) + (l_inv @ mat_a @ l_inv.T).T)
+        w_all, u_all = np.linalg.eigh(sym)
+        keep = np.where(w_all > k_min2)[0][:count]
+        vecs = l_inv.T @ u_all[:, keep]
+        return w_all[keep], vecs
+    import scipy.sparse as sp  # type: ignore
+    from scipy.sparse.linalg import LinearOperator, eigsh, splu  # type: ignore
+
+    fac = splu(sp.csc_matrix(mat_a - k_min2 * mat_m))
+    op = LinearOperator((n_dof, n_dof), matvec=lambda v: fac.solve(mat_m @ v), dtype=np.float64)
+    ev, vecs = eigsh(op, k=count, which="LA", tol=1e-10)
+    k2 = k_min2 + 1.0 / ev
+    order = np.argsort(k2)
+    k2, vecs = k2[order], vecs[:, order]
+    vecs /= np.sqrt(np.sum(vecs * (mat_m @ vecs), axis=0))[None, :]
+    return k2, vecs
+
+
+def assemble_planetary_cavity(shell: PlanetaryShell) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict]:
+    """Assemble mixed De Rham radial-VSH curl-curl (a), mass (m), parallel Chapman plasma (d), loss, wall (w), and DM sources."""
+    cells, hr, r0 = shell.cells, shell.hr, shell.r_inner
+    vsh = shell.vsh
+    Y, Psi, Phi = vsh["Y"], vsh["Psi"], vsh["Phi"]
+    w_om, e_r = vsh["w_omega"], vsh["e_r"]
+    ns, nv = len(Y), len(Psi)
+    sqrt_ll = vsh["sqrt_ll"]
+
+    off_u = 0
+    off_v = cells * ns
+    off_w = off_v + (cells - 1) * nv
+    n_dof = off_w + (cells - 1) * nv
+    mats = {k: np.zeros((n_dof, n_dof), dtype=np.float64) for k in ("a", "m", "d", "w")}
+    sources = {k: np.zeros(n_dof, dtype=np.float64) for k in ("b", "x", "y", "z")}
+
+    yr_3q = Y[:, None, :] * e_r[None, :, :]
+    yb_q = np.einsum("piq,iq->pq", yr_3q, shell.b_unit)
+    psib_q = np.einsum("aiq,iq->aq", Psi, shell.b_unit)
+    phib_q = np.einsum("aiq,iq->aq", Phi, shell.b_unit)
+
+    for c, rc_v in enumerate(shell.rc):
+        iu = slice(off_u + c * ns, off_u + (c + 1) * ns)
+        iu1 = slice(off_u + c * ns + 1, off_u + (c + 1) * ns)
+        iv_l = slice(off_v + (c - 1) * nv, off_v + c * nv) if c >= 1 else None
+        iv_r = slice(off_v + c * nv, off_v + (c + 1) * nv) if c <= cells - 2 else None
+        iw_l = slice(off_w + (c - 1) * nv, off_w + c * nv) if c >= 1 else None
+        iw_r = slice(off_w + c * nv, off_w + (c + 1) * nv) if c <= cells - 2 else None
+        rr_fac = rc_v / r0
+
+        mats["m"][iu, iu] += np.diag(np.full(ns, (rr_fac ** 2) * hr))
+        mats["a"][iu1, iu1] += np.diag(((sqrt_ll / r0) ** 2) * hr)
+
+        for iv_n, sgn in ((iv_l, -1.0), (iv_r, +1.0)):
+            if iv_n is not None:
+                mats["m"][iv_n, iv_n] += np.diag(np.full(nv, hr / 3.0))
+                mats["a"][iv_n, iv_n] += np.diag(np.full(nv, 1.0 / hr))
+                c_uv = np.diag(-sgn * (sqrt_ll / r0))
+                mats["a"][iu1, iv_n] += c_uv
+                mats["a"][iv_n, iu1] += c_uv
+        if iv_l is not None and iv_r is not None:
+            m_od = np.diag(np.full(nv, hr / 6.0))
+            a_od = np.diag(np.full(nv, -1.0 / hr))
+            mats["m"][iv_l, iv_r] += m_od
+            mats["m"][iv_r, iv_l] += m_od
+            mats["a"][iv_l, iv_r] += a_od
+            mats["a"][iv_r, iv_l] += a_od
+
+        ll2_r2 = (sqrt_ll ** 2) / (rc_v * rc_v)
+        for iw_n in (iw_l, iw_r):
+            if iw_n is not None:
+                mats["m"][iw_n, iw_n] += np.diag(np.full(nv, hr / 3.0))
+                mats["a"][iw_n, iw_n] += np.diag((hr / 3.0) * ll2_r2 + (1.0 / hr))
+        if iw_l is not None and iw_r is not None:
+            m_od = np.diag(np.full(nv, hr / 6.0))
+            aw_od = np.diag((hr / 6.0) * ll2_r2 - (1.0 / hr))
+            mats["m"][iw_l, iw_r] += m_od
+            mats["m"][iw_r, iw_l] += m_od
+            mats["a"][iw_l, iw_r] += aw_od
+            mats["a"][iw_r, iw_l] += aw_od
+
+        if float(np.max(shell.shape_cq[c])) > 1e-8:
+            sh_sqrt = np.sqrt(shell.shape_cq[c] * w_om)
+            entries_par: list[tuple[slice, np.ndarray, float, float]] = [(iu, yb_q * sh_sqrt[None, :] * rr_fac, 1.0, 0.0)]
+            if iv_l is not None:
+                entries_par.append((iv_l, psib_q * sh_sqrt[None, :], 0.5, -1.0 / hr))
+            if iv_r is not None:
+                entries_par.append((iv_r, psib_q * sh_sqrt[None, :], 0.5, +1.0 / hr))
+            if iw_l is not None:
+                entries_par.append((iw_l, phib_q * sh_sqrt[None, :], 0.5, -1.0 / hr))
+            if iw_r is not None:
+                entries_par.append((iw_r, phib_q * sh_sqrt[None, :], 0.5, +1.0 / hr))
+            for sl_p, bp, vp, sp_p in entries_par:
+                for sl_q, bq, vq, sp_q in entries_par:
+                    prof = hr * (vp * vq) + ((hr ** 3) / 12.0) * (sp_p * sp_q)
+                    if abs(prof) > 0.0:
+                        mats["d"][sl_p, sl_q] += prof * (bp @ bq.T)
+
+        b_wt = (shell.b_surf_mag * ((r0 / rc_v) ** 3)) * w_om
+        sources["b"][iu] += (yb_q @ b_wt) * (rr_fac * rc_v * hr)
+        for iv_n in (iv_l, iv_r):
+            if iv_n is not None:
+                sources["b"][iv_n] += (psib_q @ b_wt) * (0.5 * rc_v * hr)
+        for iw_n in (iw_l, iw_r):
+            if iw_n is not None:
+                sources["b"][iw_n] += (phib_q @ b_wt) * (0.5 * rc_v * hr)
+        for ax_idx, key in enumerate(("x", "y", "z")):
+            sources[key][iu] += (yr_3q[:, ax_idx, :] @ w_om) * (rr_fac * rc_v * hr)
+            for iv_n in (iv_l, iv_r):
+                if iv_n is not None:
+                    sources[key][iv_n] += (Psi[:, ax_idx, :] @ w_om) * (0.5 * rc_v * hr)
+            for iw_n in (iw_l, iw_r):
+                if iw_n is not None:
+                    sources[key][iw_n] += (Phi[:, ax_idx, :] @ w_om) * (0.5 * rc_v * hr)
+
+    iu0_1 = slice(1, ns)
+    iv1 = slice(off_v, off_v + nv)
+    iw1 = slice(off_w, off_w + nv)
+    mats["w"][iu0_1, iu0_1] += np.diag((sqrt_ll / r0) ** 2)
+    mats["w"][iv1, iv1] += np.diag(np.full(nv, 1.0 / (hr * hr)))
+    mats["w"][iw1, iw1] += np.diag(np.full(nv, 1.0 / (hr * hr)))
+    w_uv = np.diag(-sqrt_ll / (r0 * hr))
+    mats["w"][iu0_1, iv1] += w_uv
+    mats["w"][iv1, iu0_1] += w_uv
+    meta = {"ns": ns, "nv": nv, "off_u": off_u, "off_v": off_v, "off_w": off_w, "sqrt_ll": sqrt_ll, "r0": r0}
+    return mats, sources, meta
+
+
+def planetary_cavity_modes(
+    shell: PlanetaryShell,
+    peak_density: float = 0.0,
+    seconds: float = 1800.0,
+    t_sys_k: float = 300.0,
+    cached_assembly: tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict] | None = None,
+) -> dict:
+    """Compute 3D planetary-shell electromagnetic eigenmodes and Sikivie axion / dark-photon haloscope reach."""
+    mats, srcs, meta = cached_assembly if cached_assembly is not None else assemble_planetary_cavity(shell)
+    pe2 = float(peak_density) * PE2_PER_DENSITY
+    k_min2 = (0.95 / shell.r_inner) ** 2
+    k2, vecs = _solve_generalized_low_modes(mats["a"] + pe2 * mats["d"], mats["m"], k_min2, 12)
+    k_val = np.sqrt(np.maximum(1e-30, k2))
+    f_hz = C_MPS * k_val / (2.0 * math.pi)
+    rs_wall = np.sqrt(math.pi * f_hz * MU0_SI / max(1e-5, shell.surface_sigma))
+    loss_wall = (rs_wall * np.sum(vecs * (mats["w"] @ vecs), axis=0)) / (ETA0_OHM * (k_val ** 3))
+    omega_v = 2.0 * math.pi * f_hz
+    ns_m = meta["ns"]
+    loss_pl = np.zeros_like(f_hz)
+    if pe2 > 0.0:
+        for c, rc_v in enumerate(shell.rc):
+            mean_sh = float(np.mean(shell.shape_cq[c]))
+            if mean_sh > 1e-8:
+                nu_c = shell.nu_en_c[c]
+                u_c2 = np.sum(vecs[c * ns_m : (c + 1) * ns_m] ** 2, axis=0) * (((rc_v / shell.r_inner) ** 2) * shell.hr)
+                drude = (nu_c * omega_v) / (omega_v * omega_v + nu_c * nu_c)
+                loss_pl += (pe2 * mean_sh * u_c2 * drude) / np.maximum(1e-30, k2)
+    q_val = 1.0 / np.maximum(1e-9, loss_wall + loss_pl)
+    parallel = np.sum(vecs * (mats["d"] @ vecs), axis=0)
+    noise = haloscope_noise_field(f_hz, q_val, t_sys_k, seconds)
+
+    ov_b = np.abs(srcs["b"] @ vecs)
+    g_reach = (noise * k_val) / np.maximum(1e-30, ov_b * KAPPA_PER_G * q_val)
+    ib = int(np.argmin(g_reach))
+    form_b = float((ov_b[ib] ** 2) / ((shell.rms_field ** 2) * shell.volume))
+
+    ov_xyz = np.sqrt((srcs["x"] @ vecs) ** 2 + (srcs["y"] @ vecs) ** 2 + (srcs["z"] @ vecs) ** 2)
+    eps_reach = noise / np.maximum(1e-30, ov_xyz * B_HALO_T * POLARIZATION_RMS * q_val)
+    ip = int(np.argmin(eps_reach))
+    form_p = float((ov_xyz[ip] ** 2) / (3.0 * shell.volume))
+    return {
+        "k": k_val,
+        "f": f_hz,
+        "q": q_val,
+        "parallel": parallel,
+        "vecs": vecs,
+        "mats": mats,
+        "srcs": srcs,
+        "meta": meta,
+        "axion_best": {
+            "f_hz": float(f_hz[ib]),
+            "mass_fev": float(HBAR_EV_S * 2.0 * math.pi * f_hz[ib] * 1e15),
+            "q": float(q_val[ib]),
+            "form": form_b,
+            "g_gev_inv": float(g_reach[ib]),
+            "idx": ib,
+        },
+        "dark_photon_best": {
+            "f_hz": float(f_hz[ip]),
+            "mass_fev": float(HBAR_EV_S * 2.0 * math.pi * f_hz[ip] * 1e15),
+            "q": float(q_val[ip]),
+            "form": form_p,
+            "eps": float(eps_reach[ip]),
+            "idx": ip,
+        },
+    }
+
+
+def ionospheric_fast_wave(
+    shell: PlanetaryShell,
+    peak_density: float = 4.0e11,
+    q_val: float = 25.0,
+    t_sys_k: float = 900.0,
+    seconds: float = 1800.0,
+) -> dict:
+    """Solve compressional fast magnetosonic / Ionospheric Alfven Resonator modes and dark-photon kinetic-mixing reach."""
+    cells, hr = shell.cells, shell.hr
+    vsh = shell.vsh
+    Y, Psi, w_om = vsh["Y"], vsh["Psi"], vsh["w_omega"]
+    nv = len(Psi)
+    sqrt_ll = vsh["sqrt_ll"]
+    n_dof = (cells + 1) * nv
+    mat_a = np.zeros((n_dof, n_dof), dtype=np.float64)
+    mat_p = np.zeros((n_dof, n_dof), dtype=np.float64)
+    mat_m = np.zeros((n_dof, n_dof), dtype=np.float64)
+    src_z = np.zeros(n_dof, dtype=np.float64)
+
+    bxp_z = shell.b_unit[0][None, :] * Psi[:, 1, :] - shell.b_unit[1][None, :] * Psi[:, 0, :]
+    Y1 = Y[1:]
+    for c, rc_v in enumerate(shell.rc):
+        sl_l = slice(c * nv, (c + 1) * nv)
+        sl_r = slice((c + 1) * nv, (c + 2) * nv)
+        b_c = shell.b_surf_mag * ((shell.r_inner / rc_v) ** 3)
+        ne_q = float(peak_density) * np.maximum(1e-3, shell.shape_cq[c])
+        inv_va2 = 1.0 / (1.0 + (C_MPS * C_MPS * MU0_SI * ne_q * M_ION_OPLUS) / np.maximum(1e-30, b_c * b_c))
+        wt_q = w_om * inv_va2
+        g_rad = (Y1 * wt_q[None, :]) @ Y1.T * (rc_v * rc_v)
+        psi_sc = Psi * sqrt_ll[:, None, None]
+        g_ang = np.einsum("aiq,biq,q->ab", psi_sc, psi_sc, wt_q)
+        m_blk = np.eye(nv, dtype=np.float64) * (rc_v * rc_v)
+        for sla, va, sa in ((sl_l, 0.5, -1.0 / hr), (sl_r, 0.5, +1.0 / hr)):
+            for slb, vb, sb in ((sl_l, 0.5, -1.0 / hr), (sl_r, 0.5, +1.0 / hr)):
+                p_val = hr * (va * vb) + ((hr ** 3) / 12.0) * (sa * sb)
+                p_slp = hr * (sa * sb)
+                mat_a[sla, slb] += p_slp * g_rad + p_val * g_ang
+                mat_p[sla, slb] += p_slp * g_rad
+                mat_m[sla, slb] += p_val * m_blk
+            src_z[sla] += ((bxp_z * sqrt_ll[:, None]) @ wt_q) * (0.5 * rc_v * hr)
+
+    va_typ = 1.0 / math.sqrt(1.0 + (C_MPS * C_MPS * MU0_SI * float(peak_density) * M_ION_OPLUS) / (shell.rms_field ** 2))
+    k_min2 = 0.05 * ((math.pi * va_typ / shell.h_m) ** 2)
+    k2, vecs = _solve_generalized_low_modes(mat_a, mat_m, k_min2, 24)
+    across = np.sum(vecs * (mat_p @ vecs), axis=0) / np.maximum(1e-30, k2)
+    closes = across > 0.5
+    if not np.any(closes):
+        closes = np.ones_like(k2, dtype=bool)
+    k_c = np.sqrt(np.maximum(1e-30, k2[closes]))
+    f_c = C_MPS * k_c / (2.0 * math.pi)
+    drv = np.abs(src_z @ vecs[:, closes]) / k_c
+    eps = haloscope_noise_field(f_c, q_val, t_sys_k, seconds) / np.maximum(1e-30, drv * B_HALO_T * POLARIZATION_RMS * q_val)
+    ib = int(np.argmin(eps))
+    return {
+        "lowest_hz": float(f_c[0]),
+        "best_hz": float(f_c[ib]),
+        "eps_reach": float(eps[ib]),
+        "across_share": float(across[closes][ib]),
+    }
+
+
+def galactic_halo_wind_ecef(unix_ts: float) -> np.ndarray:
+    """Standard Halo Model dark-matter wind velocity vector arriving at Earth in ECEF (m/s)."""
+    r_gal = np.array([
+        [-0.0548755604, -0.8734370902, -0.4838350155],
+        [+0.4941094279, -0.4448296300, +0.7469822445],
+        [-0.8676661490, -0.1980763734, +0.4559837762],
+    ])
+    v_sun_eq = r_gal.T @ np.array([11.1e3, 240.8e3, 7.25e3])
+    gmst_r, _, _, _, eps, mean_g, lam_sun = j2000_solar_gmst(float(unix_ts))
+    v_orb_mag = 29_780.0 * (1.0 + 0.0167 * math.cos(float(mean_g)))
+    lam_vel = float(lam_sun) - 0.5 * math.pi
+    v_earth_orb = v_orb_mag * np.array([
+        math.cos(lam_vel),
+        math.cos(float(eps)) * math.sin(lam_vel),
+        math.sin(float(eps)) * math.sin(lam_vel),
+    ])
+    v_tot_eq = v_sun_eq + v_earth_orb
+    cg, sg = math.cos(float(gmst_r)), math.sin(float(gmst_r))
+    return -np.array([cg * v_tot_eq[0] + sg * v_tot_eq[1], -sg * v_tot_eq[0] + cg * v_tot_eq[1], v_tot_eq[2]])
+
+
+def chapman_transducer_gain(unix_ts: float, lats_deg: np.ndarray, lons_deg: np.ndarray, f_hz: float) -> tuple[np.ndarray, np.ndarray]:
+    """Local Earth-ionosphere waveguide transducer gain G_i(f, t) and tangential geomagnetic field B_perp_i (T)."""
+    muf_st = chapman_muf_points(float(unix_ts), lats_deg, lons_deg)
+    f_of2_mhz = muf_st / 3.15
+    f_mhz = max(1e-6, float(f_hz) * 1.0e-6)
+    gmst_r, ra_s, s_dec, *_ = j2000_solar_gmst(float(unix_ts))
+    dec_sun = math.asin(float(np.clip(s_dec, -1.0, 1.0)))
+    h_ang = float(gmst_r) + np.radians(lons_deg) - float(ra_s)
+    cos_chi = np.maximum(0.0, np.sin(np.radians(lats_deg)) * math.sin(dec_sun) + np.cos(np.radians(lats_deg)) * math.cos(dec_sun) * np.cos(h_ang))
+    # Below vertical plasma cutoff f_oF2, reflective waveguide multiplies boundary conversion; daytime D-region damps HF
+    d_atten = np.exp(-0.35 * (cos_chi ** 0.75) / np.maximum(0.04, f_mhz * f_mhz))
+    gain_wg = np.where(f_mhz < f_of2_mhz, 1.0 + 1.8 * d_atten, 1.0)
+
+    # Local horizontal geomagnetic dipole component |r_hat x B_earth| for Sikivie axion conversion
+    tilt_r, dlon_r = math.radians(11.5), math.radians(-72.6)
+    m_hat = np.array([math.sin(tilt_r) * math.cos(dlon_r), math.sin(tilt_r) * math.sin(dlon_r), math.cos(tilt_r)])
+    la_r, lo_r = np.radians(lats_deg), np.radians(lons_deg)
+    e_r = np.stack([np.cos(la_r) * np.cos(lo_r), np.cos(la_r) * np.sin(lo_r), np.sin(la_r)], axis=0)
+    b_vec = 3.05e-5 * (3.0 * (m_hat @ e_r)[None, :] * e_r - m_hat[:, None])
+    b_perp = np.linalg.norm(np.cross(e_r.T, b_vec.T), axis=1)
+    return gain_wg, b_perp
+
+
+def cmd_blind_haloscope(args: argparse.Namespace) -> None:
+    """Planetary-scale ultralight dark-photon & axion haloscope combining 3D Chapman cavity/fast-wave modes with N-station k->0 interferometry."""
+    ts_now = float(args.utc) if getattr(args, "utc", None) is not None else time.time()
+    t_sys_k = float(getattr(args, "t_sys_k", 300.0))
+    cells = int(getattr(args, "cells", 20))
+    l_max = int(getattr(args, "l_max", 3))
+
+    shell = PlanetaryShell(unix_ts=ts_now, cells=cells, l_max=l_max)
+    asm = assemble_planetary_cavity(shell)
+    cav_vac = planetary_cavity_modes(shell, peak_density=0.0, seconds=1800.0, t_sys_k=t_sys_k, cached_assembly=asm)
+    cav_ion = planetary_cavity_modes(shell, peak_density=shell.ne_peak_ref, seconds=1800.0, t_sys_k=t_sys_k, cached_assembly=asm)
+    fw_ion = ionospheric_fast_wave(shell, peak_density=shell.ne_peak_ref, seconds=1800.0)
+    shell_summary = {
+        "cavity_volume_m3": float(f"{shell.volume:.4e}"),
+        "rms_geomagnetic_field_uT": round(shell.rms_field * 1.0e6, 3),
+        "peak_f2_density_m3": float(f"{shell.ne_peak_ref:.4e}"),
+        "vacuum_schumann_mode": cav_vac["axion_best"],
+        "chapman_cavity_axion_mode": cav_ion["axion_best"],
+        "chapman_cavity_dark_photon_mode": cav_ion["dark_photon_best"],
+        "ionospheric_fast_wave": fw_ion,
+    }
+
+    specs: list[str] = list(getattr(args, "stations", None) or [])
+    if getattr(args, "stations_file", None):
+        for ln in pathlib.Path(args.stations_file).read_text(encoding="utf-8-sig").splitlines():
+            s_ln = ln.strip()
+            if s_ln and not s_ln.startswith("#"):
+                specs.append(s_ln)
+
+    if getattr(args, "slam_nodes", None):
+        b_sl = io.StringIO()
+        with contextlib.redirect_stdout(b_sl):
+            cmd_blind_slam(argparse.Namespace(
+                nodes=list(args.slam_nodes),
+                anchor_node=None,
+                anchor_lat=None,
+                anchor_lon=None,
+                allow_3d_emitters=False,
+                natural_only=True,
+            ))
+        sl_out = json.loads(b_sl.getvalue())
+        for st_s, nd_p in zip(sl_out["assimilated_stations"], args.slam_nodes):
+            nd_d = json.loads(pathlib.Path(nd_p).read_text(encoding="utf-8-sig"))
+            h_src = nd_d.get("haloscope_iq") or (nd_d["events"][0].get("iq_file") if nd_d.get("events") else None)
+            if h_src:
+                specs.append(f"{st_s['slam_lat_deg']},{st_s['slam_lon_deg']},{h_src}")
+
+    if getattr(args, "modes_only", False) or not specs:
+        print(json.dumps({"mode": "PLANETARY_SHELL_EIGENMODE_HALOSCOPE", "shell_modes": shell_summary}, indent=2))
+        return
+
+    if len(specs) < 4:
+        raise SystemExit("blind-haloscope requires at least 4 station streams (scales to 500+ stations via --stations-file)")
+
+    def_fs = float(getattr(args, "rate_hz", 400.0))
+    f_center_hz = float(getattr(args, "freq_hz", 18_500.0))
+    max_par = max(1, min(32, int(getattr(args, "max_parallel", 24))))
+
+    def _load_one_halo(sp_str: str) -> dict | None:
+        parts = sp_str.lstrip("\ufeff").split(",", 2)
+        if len(parts) != 3:
+            raise SystemExit(f"Station spec must be 'lat,lon,path_or_uri': {sp_str}")
+        sla, slo, src = float(parts[0]), float(parts[1]), parts[2].strip()
+        is_live_uri = src.startswith(("kiwi://", "spyserver://", "http://", "https://"))
+        try:
+            if (not is_live_uri) and pathlib.Path(src).suffix.lower() == ".json":
+                dj = json.loads(pathlib.Path(src).read_text(encoding="utf-8-sig"))
+                iq_v = np.asarray(dj["iq_real"], dtype=np.float64) + 1j * np.asarray(dj["iq_imag"], dtype=np.float64)
+                return {
+                    "lat": sla,
+                    "lon": slo,
+                    "iq": iq_v,
+                    "fs": float(dj.get("rate_hz", def_fs)),
+                    "t0": float(dj.get("t0_utc", ts_now)),
+                    "has_utc": ("t0_utc" in dj),
+                    "f_hz": float(dj.get("freq_hz", f_center_hz)),
+                }
+            iq_v, fs_v, t0_v, uri_mhz = load_iq_source(src, default_rate_hz=def_fs)
+            f_v = float(uri_mhz) * 1.0e6 if uri_mhz is not None else f_center_hz
+            return {"lat": sla, "lon": slo, "iq": iq_v.astype(np.complex128), "fs": float(fs_v), "t0": float(t0_v), "has_utc": is_live_uri, "f_hz": f_v}
+        except Exception:
+            if is_live_uri:
+                return None
+            raise
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_par, len(specs))) as pool:
+        st_list = [s for s in pool.map(_load_one_halo, specs) if s is not None]
+    if len(st_list) < 4:
+        raise SystemExit(f"blind-haloscope requires at least 4 reachable stations (got {len(st_list)} of {len(specs)})")
+
+    n_st = len(st_list)
+    fs = float(st_list[0]["fs"])
+    f_lo = float(args.freq_hz) if getattr(args, "freq_hz", None) is not None else float(st_list[0]["f_hz"])
+    t_obs_utc = float(args.utc) if getattr(args, "utc", None) is not None else float(np.median([s["t0"] for s in st_list]))
+
+    # Align common overlapping sample window when live streams or explicit-UTC JSON captures differ in start time
+    t0_max = max(s["t0"] for s in st_list)
+    t1_min = min(s["t0"] + len(s["iq"]) / s["fs"] for s in st_list)
+    if all(s["has_utc"] for s in st_list) and (t1_min - t0_max >= (64.0 / fs)):
+        n_common = int((t1_min - t0_max) * fs)
+        iq_rows = []
+        for s in st_list:
+            i_off = max(0, int(round((t0_max - s["t0"]) * s["fs"])))
+            seg = s["iq"][i_off : i_off + n_common]
+            if len(seg) < n_common:
+                seg = np.pad(seg, (0, n_common - len(seg)))
+            iq_rows.append(seg)
+        iq_mat = np.stack(iq_rows, axis=0)
+    else:
+        n_common = min(len(s["iq"]) for s in st_list)
+        iq_mat = np.stack([s["iq"][:n_common] for s in st_list], axis=0)
+
+    n_fft = int(getattr(args, "nfft", 0)) or min(1024, max(64, 1 << int(math.floor(math.log2(max(64, n_common // 16))))))
+    m_blk = n_common // n_fft
+    if m_blk < 4:
+        n_fft = max(32, n_common // 4)
+        m_blk = max(1, n_common // n_fft)
+    t_int_s = (m_blk * n_fft) / fs
+    df_enbw = 1.5 * (fs / float(n_fft))
+
+    lats = np.array([s["lat"] for s in st_list], dtype=np.float64)
+    lons = np.array([s["lon"] for s in st_list], dtype=np.float64)
+    r_ecef = np.array([wgs84_ecef(float(la), float(lo)) for la, lo in zip(lats, lons)], dtype=np.float64)
+
+    # O(N * M^2 * B) Gram-matrix cross-spectral Frobenius detector with per-station whitening & RFI spike capping
+    win = np.hanning(n_fft)
+    segs = iq_mat[:, : m_blk * n_fft].reshape(n_st, m_blk, n_fft) * win[None, None, :]
+    xf = np.fft.fftshift(np.fft.fft(segs, axis=2), axes=2)
+    f_bins = f_lo + np.fft.fftshift(np.fft.fftfreq(n_fft, 1.0 / fs))
+    psd_ii = np.mean(np.abs(xf) ** 2, axis=1)
+    med_i = np.median(psd_ii, axis=1, keepdims=True) + 1e-18
+    xw = xf / np.sqrt(med_i[:, None, :])
+    bp_i = np.mean(np.abs(xw) ** 2, axis=1)
+    med_array_b = np.median(bp_i, axis=0, keepdims=True) + 1e-12
+    xw_clean = xw * np.minimum(1.0, np.sqrt((6.0 * med_array_b) / np.maximum(1e-12, bp_i)))[:, None, :]
+
+    g_bmm = np.einsum("nmb,nkb->bmk", np.conj(xw_clean), xw_clean) / float(m_blk)
+    f_off = np.real(np.einsum("bmk,bkm->b", g_bmm, g_bmm)) - np.sum(np.mean(np.abs(xw_clean) ** 2, axis=1) ** 2, axis=0)
+    med_f = float(np.median(f_off))
+    mad_f = float(np.median(np.abs(f_off - med_f))) * 1.4826 + 1e-12
+    z_cross = (f_off - med_f) / mad_f
+    b_pk = int(np.argmax(z_cross))
+    z_pk = float(z_cross[b_pk])
+    f_pk = float(f_bins[b_pk])
+    med_single_snr = float(np.median(psd_ii[:, b_pk] / med_i[:, 0]) - 1.0) * math.sqrt(float(m_blk))
+
+    # Hollow N x N cross-spectral matrix at candidate Compton line f_pk
+    xb = xw_clean[:, :, b_pk]
+    s_mat = (xb @ np.conj(xb.T)) / float(m_blk)
+    s_hollow = s_mat.copy()
+    np.fill_diagonal(s_hollow, 0.0)
+    evals_h, evecs_h = np.linalg.eigh(s_hollow)
+    v_top = evecs_h[:, int(np.argmax(evals_h))]
+    n_part = float((np.sum(np.abs(v_top) ** 2) ** 2) / np.maximum(1e-18, np.sum(np.abs(v_top) ** 4)))
+
+    # Standard Halo Model Gaussian de Broglie coherence kernel across all N*(N-1)/2 baselines
+    iu, ju = np.triu_indices(n_st, k=1)
+    n_baselines = len(iu)
+    b_ij = r_ecef[iu] - r_ecef[ju]
+    dist2_ij = np.sum(b_ij ** 2, axis=1)
+    v0_1d = 220_000.0 / math.sqrt(2.0)
+    k_vir = (2.0 * math.pi * max(1.0, abs(f_pk)) * v0_1d) / (C_MPS * C_MPS)
+    r_coh_km = 1.0 / (max(1e-15, k_vir) * 1000.0)
+    w_db = np.exp(-0.5 * (k_vir * k_vir) * dist2_ij)
+    eff_baselines = float(np.sum(w_db * w_db))
+
+    v_wind_pred = galactic_halo_wind_ecef(t_obs_utc)
+    gain_wg, b_perp_st = chapman_transducer_gain(t_obs_utc, lats, lons, max(1.0, abs(f_pk)))
+    # Effective capture area capped by physical wavelength squared / (4 pi)
+    lam_em = C_MPS / max(1.0, abs(f_pk))
+    a_eff_m2 = (lam_em * lam_em) / (4.0 * math.pi)
+    p_noise_w = K_BOLTZ * t_sys_k * df_enbw
+
+    # Compute 95% CL exclusion upper limits on kinetic mixing eps & Sikivie g_axion from baseline noise floor
+    snr_95 = 1.96 / math.sqrt(max(1.0, float(m_blk) * eff_baselines))
+    mean_g2 = float(np.mean(gain_wg ** 2))
+    mean_gb2 = float(np.mean((gain_wg * b_perp_st) ** 2))
+    k_em_pk = 2.0 * math.pi * max(1.0, abs(f_pk)) / C_MPS
+    eps_95 = math.sqrt((snr_95 * p_noise_w) / max(1e-35, (2.0 / 3.0) * C_MPS * RHO_HALO_J_M3 * a_eff_m2 * mean_g2))
+    g_95 = (k_em_pk / KAPPA_PER_G) * math.sqrt((2.0 * MU0_SI * snr_95 * p_noise_w) / max(1e-45, C_MPS * a_eff_m2 * mean_gb2))
+
+    if z_pk < 6.0 or n_part < max(3.5, 0.18 * n_st):
+        print(json.dumps({
+            "mode": "MULTI_STATION_PLANETARY_HALOSCOPE",
+            "stations_used": n_st,
+            "baselines_total": n_baselines,
+            "effective_coherent_baselines": round(eff_baselines, 2),
+            "wavefront_regime": "LOCAL_UNCORRELATED_RFI",
+            "candidate_freq_hz": round(f_pk, 4),
+            "cross_spectral_z_sigma": round(z_pk, 2),
+            "participation_stations": round(n_part, 2),
+            "median_single_station_snr_sigma": round(med_single_snr, 2),
+            "de_broglie_coherence_km": round(r_coh_km, 1),
+            "eps_95cl_limit": float(f"{eps_95:.4e}"),
+            "g_axion_95cl_gev_inv": float(f"{g_95:.4e}"),
+            "shell_modes": shell_summary,
+        }, indent=2))
+        return
+
+    # Scan 3D Halo Wind Ball (|v| <= 440 km/s) and refine continuous velocity vector v_wind
+    vg1 = np.linspace(-400e3, 400e3, 17)
+    vx, vy, vz = np.meshgrid(vg1, vg1, vg1, indexing="ij")
+    v_ball = np.stack([vx.ravel(), vy.ravel(), vz.ravel()], axis=1)
+    v_ball = v_ball[np.linalg.norm(v_ball, axis=1) <= 440e3]
+
+    s_pairs = s_mat[iu, ju]
+    pm = w_db >= 0.04
+    if int(np.sum(pm)) < 6:
+        pm = np.argsort(w_db)[::-1][: min(len(w_db), max(6, n_st))]
+    sw_sub = s_pairs[pm] * w_db[pm]
+    b_sub = b_ij[pm]
+    ph_grid = (2.0 * math.pi * f_pk / (C_MPS * C_MPS)) * (b_sub @ v_ball.T)
+    re_corr = np.real(sw_sub @ np.exp(1j * ph_grid))
+    v_seed = v_ball[int(np.argmax(re_corr))]
+
+    wt_nls = np.sqrt(np.abs(sw_sub))
+    aph = np.angle(s_pairs[pm])
+    sv = solve_nls(
+        lambda vk: wt_nls * np.sin(0.5 * (aph + (2.0 * math.pi * f_pk / (C_MPS * C_MPS)) * (b_sub @ (vk * 1.0e3)))),
+        v_seed * 1.0e-3,
+        [-520.0, -520.0, -520.0],
+        [+520.0, +520.0, +520.0],
+        max_nfev=100,
+    )
+    vw_fit = sv.x * 1.0e3
+    ph_f = (2.0 * math.pi * f_pk / (C_MPS * C_MPS)) * (b_sub @ vw_fit)
+    cs_denom = float(np.sum(np.abs(s_pairs[pm]) * w_db[pm])) + 1e-18
+    halo_coh = float(np.real(np.sum(sw_sub * np.exp(1j * ph_f))) / cs_denom)
+    z_halo = float(np.real(np.sum(sw_sub * np.exp(1j * ph_f))) / math.sqrt(max(1e-18, (0.5 / float(m_blk)) * float(np.sum(w_db[pm] ** 2)))))
+    v_mag = max(1.0, float(np.linalg.norm(vw_fit)))
+    v_phase_c = C_MPS / v_mag
+    cos_cygnus = float(np.dot(vw_fit, v_wind_pred) / (v_mag * float(np.linalg.norm(v_wind_pred))))
+    cygnus_err_deg = math.degrees(math.acos(float(np.clip(cos_cygnus, -1.0, 1.0))))
+
+    # Zero-DOF Standard Halo Model Cygnus coherence + narrowband Compton linewidth veto (rejects MSK broadcasts & 4-node aliasing)
+    ph_shm = (2.0 * math.pi * f_pk / (C_MPS * C_MPS)) * (b_sub @ v_wind_pred)
+    shm_coh = float(np.real(np.sum(sw_sub * np.exp(1j * ph_shm))) / cs_denom)
+    s_diag = np.mean(np.abs(xw_clean) ** 2, axis=(0, 1))
+    w_halo_bins = max(2, int(math.ceil((abs(f_pk) / Q_HALO) / max(1e-9, fs / float(n_fft)))))
+    wings = np.concatenate([
+        s_diag[max(0, b_pk - w_halo_bins - 12) : max(0, b_pk - w_halo_bins - 2)],
+        s_diag[min(n_fft, b_pk + w_halo_bins + 3) : min(n_fft, b_pk + w_halo_bins + 13)],
+    ])
+    is_wideband_msk = (len(wings) >= 4) and (float(s_diag[b_pk]) > 1.5) and ((float(np.median(wings)) - 1.0) > 0.35 * (float(s_diag[b_pk]) - 1.0))
+
+    is_dm = (
+        (halo_coh >= 0.30)
+        and (shm_coh >= 0.25)
+        and (z_halo >= 8.0)
+        and (n_part >= max(4.0, 0.30 * n_st))
+        and (not is_wideband_msk)
+    )
+    regime = "DARK_MATTER_HALO_TRANSDUCER" if is_dm else "SUBLUMINAL_OR_LUMINAL_EM_WAVE"
+
+    # Unbiased cross-spectral signal-to-noise ratio -> measured kinetic mixing eps & Sikivie g_axion
+    snr_meas = max(0.0, float(np.real(np.sum(s_pairs[pm] * w_db[pm] * np.exp(1j * ph_f))) / max(1e-12, float(np.sum(w_db[pm] ** 2)))))
+    eps_meas = math.sqrt((snr_meas * p_noise_w) / max(1e-35, (2.0 / 3.0) * C_MPS * RHO_HALO_J_M3 * a_eff_m2 * mean_g2)) if is_dm else None
+    g_meas = (k_em_pk / KAPPA_PER_G) * math.sqrt((2.0 * MU0_SI * snr_meas * p_noise_w) / max(1e-45, C_MPS * a_eff_m2 * mean_gb2)) if is_dm else None
+    mass_ev = HBAR_EV_S * 2.0 * math.pi * abs(f_pk)
+
+    print(json.dumps({
+        "mode": "MULTI_STATION_PLANETARY_HALOSCOPE",
+        "stations_used": n_st,
+        "baselines_total": n_baselines,
+        "effective_coherent_baselines": round(eff_baselines, 2),
+        "wavefront_regime": regime,
+        "compton_freq_hz": round(f_pk, 4),
+        "boson_mass_ev": float(f"{mass_ev:.6e}"),
+        "boson_mass_nev": round(mass_ev * 1.0e9, 6),
+        "de_broglie_coherence_km": round(r_coh_km, 1),
+        "cross_spectral_z_sigma": round(z_pk, 2),
+        "halo_kernel_z_sigma": round(z_halo, 2),
+        "median_single_station_snr_sigma": round(med_single_snr, 2),
+        "participation_stations": round(n_part, 2),
+        "halo_phase_coherence": round(halo_coh, 4),
+        "phase_velocity_over_c": round(v_phase_c, 1),
+        "recovered_halo_wind_kms": round(v_mag / 1000.0, 2),
+        "cygnus_apex_offset_deg": round(cygnus_err_deg, 2),
+        "kinetic_mixing_eps": float(f"{eps_meas:.4e}") if eps_meas is not None else None,
+        "axion_coupling_g_gev_inv": float(f"{g_meas:.4e}") if g_meas is not None else None,
+        "eps_95cl_limit": float(f"{eps_95:.4e}"),
+        "g_axion_95cl_gev_inv": float(f"{g_95:.4e}"),
+        "shell_modes": shell_summary,
+    }, indent=2))
+
+
 def _restart_rtl_usb_device() -> str:
     """Restart a wedged RTL2832U (USB 0BDA:2838) through pnputil on Windows; requires an elevated token."""
     if os.name != "nt":
@@ -6461,6 +7232,133 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
             and max_dr_err_ppm <= 2.5
         )
 
+        # 3l) blind-haloscope verification: 3D curl-curl De Rham gradient annihilation, Chapman parallel plasma shift,
+        #     natural-unit Sikivie/dark-photon haloscope reach, Alfven fast-wave scaling, & 120-station (7,140-baseline) sieve
+        sh_hl = PlanetaryShell(unix_ts=1_704_329_400.0, top_km=420.0, cells=16, l_max=3)
+        asm_hl = assemble_planetary_cavity(sh_hl)
+        mats_hl, srcs_hl, meta_hl = asm_hl
+        ns_hl, nv_hl = meta_hl["ns"], meta_hl["nv"]
+        phi_hl = rng.normal(size=(sh_hl.cells + 1, ns_hl))
+        phi_hl[0, :] = 0.0
+        phi_hl[-1, :] = 0.0
+        gv_hl = np.zeros(mats_hl["a"].shape[0], dtype=np.float64)
+        for c_h in range(sh_hl.cells):
+            gv_hl[c_h * ns_hl : (c_h + 1) * ns_hl] = sh_hl.r_inner * (phi_hl[c_h + 1] - phi_hl[c_h]) / sh_hl.hr
+        for j_h in range(1, sh_hl.cells):
+            gv_hl[meta_hl["off_v"] + (j_h - 1) * nv_hl : meta_hl["off_v"] + j_h * nv_hl] = meta_hl["sqrt_ll"] * phi_hl[j_h, 1:]
+        grad_hl_err = float(np.max(np.abs(mats_hl["a"] @ gv_hl))) / max(1e-30, float(np.max(np.abs(mats_hl["a"]))) * float(np.max(np.abs(gv_hl))))
+
+        cav_0 = planetary_cavity_modes(sh_hl, peak_density=0.0, seconds=1800.0, t_sys_k=300.0, cached_assembly=asm_hl)
+        cav_p1 = planetary_cavity_modes(sh_hl, peak_density=0.20, seconds=1800.0, t_sys_k=300.0, cached_assembly=asm_hl)
+        cav_p2 = planetary_cavity_modes(sh_hl, peak_density=0.2002, seconds=1800.0, t_sys_k=300.0, cached_assembly=asm_hl)
+        i_p1 = int(cav_p1["axion_best"]["idx"])
+        v_p1 = cav_p1["vecs"][:, i_p1]
+        j_p2 = int(np.argmax(np.abs(v_p1 @ (mats_hl["m"] @ cav_p2["vecs"]))))
+        par_p1 = float(cav_p1["parallel"][i_p1])
+        dk2_p1 = ((float(cav_p2["k"][j_p2]) ** 2) - (float(cav_p1["k"][i_p1]) ** 2)) / (0.0002 * PE2_PER_DENSITY)
+
+        # Verify Sikivie axion g & dark-photon eps reach against natural-unit haloscope equation (hbar = c = 1)
+        ax_0, dp_0 = cav_0["axion_best"], cav_0["dark_photon_best"]
+        hbarc_ev_m = HBAR_J_S * C_MPS / E_CHARGE
+        rho_nat = (RHO_HALO_J_M3 / E_CHARGE) * (hbarc_ev_m ** 3)
+        vol_nat = sh_hl.volume / (hbarc_ev_m ** 3)
+        b2_nat = (sh_hl.rms_field ** 2) / MU0_SI / E_CHARGE * (hbarc_ev_m ** 3)
+        m_ax_ev = 2.0 * math.pi * HBAR_EV_S * ax_0["f_hz"]
+        n_ax_nat = (K_BOLTZ * 300.0 * math.sqrt(ax_0["f_hz"] / Q_HALO / 1800.0) / E_CHARGE) * (HBAR_J_S / E_CHARGE)
+        g_nat_exp = math.sqrt(4.0 * n_ax_nat * m_ax_ev / (rho_nat * b2_nat * vol_nat * ax_0["form"] * ax_0["q"])) * 1.0e9
+        m_dp_ev = 2.0 * math.pi * HBAR_EV_S * dp_0["f_hz"]
+        n_dp_nat = (K_BOLTZ * 300.0 * math.sqrt(dp_0["f_hz"] / Q_HALO / 1800.0) / E_CHARGE) * (HBAR_J_S / E_CHARGE)
+        eps_nat_exp = math.sqrt(4.0 * n_dp_nat / (rho_nat * m_dp_ev * vol_nat * dp_0["form"] * dp_0["q"]))
+
+        fw_1 = ionospheric_fast_wave(sh_hl, peak_density=1.0e11, seconds=1800.0)
+        fw_4 = ionospheric_fast_wave(sh_hl, peak_density=4.0e11, seconds=1800.0)
+        ok_halo_modes = (
+            grad_hl_err < 1.0e-12
+            and abs(dk2_p1 - par_p1) / max(1e-9, par_p1) <= 0.02
+            and abs(ax_0["g_gev_inv"] - g_nat_exp) / g_nat_exp <= 0.01
+            and abs(dp_0["eps"] - eps_nat_exp) / eps_nat_exp <= 0.01
+            and abs((fw_1["lowest_hz"] / fw_4["lowest_hz"]) - 2.0) <= 0.03
+        )
+
+        # 120-station (7,140-baseline) planetary haloscope verification across RFI, terrestrial wave, and sub-noise dark photon
+        n_hs = 120
+        idx_hs = np.arange(n_hs, dtype=np.float64) + 0.5
+        la_hs = np.degrees(np.arcsin(1.0 - 2.0 * idx_hs / n_hs))
+        lo_hs = ((np.degrees(2.0 * math.pi * idx_hs / ((1.0 + math.sqrt(5.0)) / 2.0)) + 180.0) % 360.0) - 180.0
+        r_hs = np.array([wgs84_ecef(float(la), float(lo)) for la, lo in zip(la_hs, lo_hs)], dtype=np.float64)
+        u_hs = r_hs / np.linalg.norm(r_hs, axis=1, keepdims=True)
+        ts_hs, f_lo_hs, fs_hs, m_hs, nfft_hs = 1_704_329_400.0, 18_500.0, 400.0, 24, 256
+        nsamp_hs = m_hs * nfft_hs
+        tv_hs = np.arange(nsamp_hs, dtype=np.float64) / fs_hs
+        fc_off_hs = 42.1875
+        fc_true_hs = f_lo_hs + fc_off_hs
+        vw_true_hs = galactic_halo_wind_ecef(ts_hs)
+        v0_hs = 220_000.0 / math.sqrt(2.0)
+        v_draws_hs = vw_true_hs[None, :] + rng.normal(0.0, v0_hs, size=(120, 3))
+        df_m_hs = fc_off_hs + 0.5 * fc_true_hs * (np.sum(v_draws_hs ** 2, axis=1) / (C_MPS * C_MPS))
+        ph0_hs = rng.uniform(0.0, 2.0 * math.pi, size=120)
+        p_hat_hs = np.array([0.48, -0.62, 0.620967])
+        p_hat_hs /= np.linalg.norm(p_hat_hs)
+        p_tang_hs = np.linalg.norm(np.cross(u_hs, p_hat_hs[None, :]), axis=1)
+        g_wg_hs, _ = chapman_transducer_gain(ts_hs, la_hs, lo_hs, fc_true_hs)
+        lam_hs = C_MPS / fc_true_hs
+        aeff_hs = (lam_hs * lam_hs) / (4.0 * math.pi)
+        eps_true_hs = 7.2e-17
+        amp_i_hs = np.sqrt((eps_true_hs ** 2) * C_MPS * RHO_HALO_J_M3 * aeff_hs * (g_wg_hs ** 2) * (p_tang_hs ** 2) / (K_BOLTZ * 300.0 * fs_hs))
+        sp_ph_hs = -(2.0 * math.pi * fc_true_hs / (C_MPS * C_MPS)) * (r_hs @ v_draws_hs.T)
+        # Synthesize m_hs = 24 independent coherence-time snapshots (~30 min total campaign across 24 halo granules)
+        tv_blk_hs = np.arange(nfft_hs, dtype=np.float64) / fs_hs
+        ph0_hs = rng.uniform(0.0, 2.0 * math.pi, size=(m_hs, 120))
+        tm_blk_hs = np.exp(1j * (2.0 * math.pi * df_m_hs[None, :, None] * tv_blk_hs[None, None, :] + ph0_hs[:, :, None])) / math.sqrt(120.0)
+        dm_blks_hs = np.einsum("nm,bmk->nbk", amp_i_hs[:, None] * np.exp(1j * sp_ph_hs), tm_blk_hs).reshape(n_hs, nsamp_hs)
+        iq_hs_dm = ((rng.normal(size=(n_hs, nsamp_hs)) + 1j * rng.normal(size=(n_hs, nsamp_hs))) / math.sqrt(2.0)) + dm_blks_hs
+        iq_hs_dm[3] += 18.0 * np.exp(1j * 2.0 * math.pi * (-65.0) * tv_hs)
+        iq_hs_dm[55] += 15.0 * np.exp(1j * (2.0 * math.pi * (-65.0) * tv_hs + 0.9))
+
+        r_tx_hs = wgs84_ecef(38.0, -79.0)
+        d_tx_hs = np.linalg.norm(r_hs - r_tx_hs[None, :], axis=1)
+        iq_hs_tr = ((rng.normal(size=(n_hs, nsamp_hs)) + 1j * rng.normal(size=(n_hs, nsamp_hs))) / math.sqrt(2.0)) + 0.10 * np.exp(
+            1j * (2.0 * math.pi * 28.0 * tv_hs[None, :] - (2.0 * math.pi * (f_lo_hs + 28.0) / C_MPS) * d_tx_hs[:, None])
+        )
+
+        hs_dm_list, hs_tr_list = [], []
+        for k_h in range(n_hs):
+            p_dm_k = pathlib.Path(td_inv) / f"hs_dm_{k_h}.cf32"
+            p_tr_k = pathlib.Path(td_inv) / f"hs_tr_{k_h}.cf32"
+            iq_hs_dm[k_h].astype(np.complex64).tofile(p_dm_k)
+            iq_hs_tr[k_h].astype(np.complex64).tofile(p_tr_k)
+            hs_dm_list.append(f"{la_hs[k_h]:.4f},{lo_hs[k_h]:.4f},{p_dm_k}")
+            hs_tr_list.append(f"{la_hs[k_h]:.4f},{lo_hs[k_h]:.4f},{p_tr_k}")
+        f_list_dm = pathlib.Path(td_inv) / "hs_dm_nodes.txt"
+        f_list_tr = pathlib.Path(td_inv) / "hs_tr_nodes.txt"
+        f_list_dm.write_text("\n".join(hs_dm_list), encoding="utf-8")
+        f_list_tr.write_text("\n".join(hs_tr_list), encoding="utf-8")
+
+        b_hdm, b_htr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(b_hdm):
+            cmd_blind_haloscope(argparse.Namespace(
+                stations=[], stations_file=str(f_list_dm), slam_nodes=None, modes_only=False,
+                freq_hz=f_lo_hs, rate_hz=fs_hs, utc=ts_hs, t_sys_k=300.0, nfft=nfft_hs, cells=12, l_max=2, max_parallel=16,
+            ))
+        with contextlib.redirect_stdout(b_htr):
+            cmd_blind_haloscope(argparse.Namespace(
+                stations=[], stations_file=str(f_list_tr), slam_nodes=None, modes_only=False,
+                freq_hz=f_lo_hs, rate_hz=fs_hs, utc=ts_hs, t_sys_k=300.0, nfft=nfft_hs, cells=12, l_max=2, max_parallel=16,
+            ))
+        res_hdm = json.loads(b_hdm.getvalue())
+        res_htr = json.loads(b_htr.getvalue())
+        ok_haloscope = (
+            ok_halo_modes
+            and res_htr["wavefront_regime"] == "SUBLUMINAL_OR_LUMINAL_EM_WAVE"
+            and res_hdm["wavefront_regime"] == "DARK_MATTER_HALO_TRANSDUCER"
+            and int(res_hdm["baselines_total"]) == 7140
+            and float(res_hdm["median_single_station_snr_sigma"]) <= 3.4
+            and float(res_hdm["halo_kernel_z_sigma"]) >= 25.0
+            and float(res_hdm["phase_velocity_over_c"]) >= 500.0
+            and float(res_hdm["cygnus_apex_offset_deg"]) <= 28.0
+            and 0.55 <= (float(res_hdm["kinetic_mixing_eps"]) / eps_true_hs) <= 1.65
+        )
+
     all_ok = (
         all_ok
         and ok_clock
@@ -6478,6 +7376,7 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
         and ok_grid
         and ok_cosmo
         and ok_slam
+        and ok_haloscope
     )
 
     out = {
@@ -6516,6 +7415,7 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
             "tabula_rasa_alien_cosmography_ok": bool(ok_cosmo),
             "zero_anchor_parasitic_slam_ok": bool(ok_slam),
             "slam_mean_baseline_err_km": round(mean_bl_err_km, 2),
+            "planetary_dark_matter_haloscope_ok": bool(ok_haloscope),
         },
         "zero_geography_coldstart_benchmarks": bench_results,
     }
@@ -6676,6 +7576,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_bgrd.add_argument("--stations", nargs="+", required=True, help="4+ 'lat,lon,iq_or_json' specs")
     p_bgrd.add_argument("--rate-hz", type=int, default=48_000, help="Default sample rate in Hz for headerless IQ streams")
     p_bgrd.set_defaults(func=cmd_blind_grid)
+
+    p_bhal = sub.add_parser("blind-haloscope", help="Planetary-scale ultralight dark-photon & axion haloscope across 3D Chapman cavity modes and N-station streams.")
+    p_bhal.add_argument("--stations", nargs="*", default=[], help="Station specs 'lat,lon,path_or_uri' (.cf32/.wav/.json, kiwi://, spyserver://, https://)")
+    p_bhal.add_argument("--stations-file", default=None, help="Text file of 'lat,lon,path_or_uri' lines for 100-800+ station haloscope runs")
+    p_bhal.add_argument("--slam-nodes", nargs="*", default=None, help="Optional anonymous zero-coordinate station JSONs assimilated via blind-slam")
+    p_bhal.add_argument("--modes-only", action="store_true", help="Solve 3D spherical-shell Chapman cavity & Alfvén fast-wave haloscope eigenmodes only")
+    p_bhal.add_argument("--freq-hz", type=float, default=18_500.0, help="Nominal passband center frequency in Hz (default: 18500.0)")
+    p_bhal.add_argument("--rate-hz", type=float, default=400.0, help="Default baseband sample rate in Hz for raw IQ files")
+    p_bhal.add_argument("--utc", type=float, default=None, help="Observation Unix UTC timestamp override")
+    p_bhal.add_argument("--t-sys-k", type=float, default=300.0, help="Effective system noise temperature in Kelvin")
+    p_bhal.add_argument("--nfft", type=int, default=0, help="Optional explicit FFT length per coherence block")
+    p_bhal.add_argument("--cells", type=int, default=20, help="Radial cells for 3D spherical-shell curl-curl solver")
+    p_bhal.add_argument("--l-max", type=int, default=3, help="Maximum spherical-harmonic degree for 3D cavity solver")
+    p_bhal.add_argument("--max-parallel", type=int, default=24, help="Maximum concurrent network stream connections (default: 24)")
+    p_bhal.set_defaults(func=cmd_blind_haloscope)
 
     p_tl = sub.add_parser("tle-locate", help="Blind whole-Earth two-pass Doppler geolocation against an offline TLE catalog.")
     p_tl.add_argument("pass1")
