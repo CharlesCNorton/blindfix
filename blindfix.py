@@ -275,7 +275,8 @@ def load_iq_samples(iq_path: pathlib.Path, fmt: str = "") -> np.ndarray:
 
 
 def capture_iq(freq_hz: int, rate_hz: int, gain_db: float, seconds: float, tag: str = "cap") -> tuple[np.ndarray, float]:
-    nsamp = int(round(rate_hz * seconds))
+    trim_samp = 262_144 if rate_hz >= 1_000_000 else 32_768
+    nsamp = int(round(rate_hz * seconds)) + trim_samp
     custom_cmd = os.environ.get("BLINDFIX_IQ_CMD", "").strip()
     custom_fmt = os.environ.get("BLINDFIX_IQ_FMT", "").strip()
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -310,9 +311,9 @@ def capture_iq(freq_hz: int, rate_hz: int, gain_db: float, seconds: float, tag: 
             raise RuntimeError(f"IQ capture failed ({tag}, rc={p.returncode}): {err}")
         iq = load_iq_samples(iq_path, custom_fmt)
     t_start = t1 - len(iq) / float(rate_hz)
-    if len(iq) > 32768:
-        t_start += 32768.0 / float(rate_hz)
-        iq = iq[32768:]
+    if len(iq) > trim_samp + 16384:
+        t_start += float(trim_samp) / float(rate_hz)
+        iq = iq[trim_samp:]
     iq -= np.mean(iq)
     return iq, t_start
 
@@ -1501,7 +1502,7 @@ def extract_coherent_narrowband_carriers(
         if snr_loc < min_snr_db:
             continue
         f_exact = float(f_grid[b_i]) + refined_subbin_delta(sp, b_i, log_domain=True) * df_b
-        if fs_hz >= 500_000.0 and min(f_exact % 48_000.0, 48_000.0 - (f_exact % 48_000.0)) <= 65.0:
+        if fs_hz >= 500_000.0 and min(f_exact % 48_000.0, 48_000.0 - (f_exact % 48_000.0)) <= 130.0:
             continue
         out.append({"f_hz": round(f_exact, 3), "snr_db": round(snr_loc, 2)})
         taken.append(b_i)
@@ -1862,6 +1863,40 @@ def _measure_multiband_diurnal_addons(include_satellites: bool = True, natural_o
     """Sample geographic-data-free higher-frequency diurnal, meteoric, sidereal, and optional orbital channels."""
     out: dict = {}
 
+    # 0) Symmetric A-B-B-A Dicke-bracketed ITU radio-astronomy synchrotron ladder FIRST (before long L-band self-heating)
+    gd: dict = {}
+    fl_446_pair: list[float] = []
+    ng_446_pair: list[int] = []
+    for fm, key_fl in (
+        (446_500_000, "fl_446_a"),
+        (49_000_000, "fl_49_db"),
+        (73_800_000, "fl_74_db"),
+        (151_500_000, "fl_151_db"),
+        (408_000_000, "fl_408_db"),
+        (446_500_000, "fl_446_b"),
+    ):
+        time.sleep(0.11)
+        iq_g, _ = capture_iq(fm, 2_048_000, 40.2, 1.3, f"gal{fm // 1_000_000}")
+        fl_g, ng_b = gaussian_kurtosis_floor_db(iq_g, nfft=1024, sk_max=0.20)
+        if not natural_only and key_fl == "fl_446_a":
+            c446 = extract_coherent_narrowband_carriers(iq_g, 2_048_000.0, float(fm), min_snr_db=24.0, max_carriers=2)
+            if c446:
+                out.setdefault("local_lo_refs", []).extend(c446)
+        del iq_g
+        if key_fl in ("fl_446_a", "fl_446_b"):
+            fl_446_pair.append(fl_g)
+            ng_446_pair.append(ng_b)
+        else:
+            gd[key_fl] = round(fl_g, 3)
+            gd[f"{key_fl}_gauss_bins"] = ng_b
+    gd["fl_446_db"] = round(float(np.mean(fl_446_pair)), 3)
+    gd["fl_446_db_gauss_bins"] = int(round(float(np.mean(ng_446_pair))))
+    gd["diff_db"] = round(gd["fl_49_db"] - gd["fl_446_db"], 3)
+    gd["diff_74_db"] = round(gd["fl_74_db"] - gd["fl_446_db"], 3)
+    gd["diff_151_db"] = round(gd["fl_151_db"] - gd["fl_446_db"], 3)
+    gd["diff_408_db"] = round(gd["fl_408_db"] - gd["fl_446_db"], 3)
+    out["galactic_dicke"] = gd
+
     # 1) Opportunistic VHF meteor-scatter & passive LO crystal deskew channels (skipped under --natural-only)
     if not natural_only:
         time.sleep(0.15)
@@ -2056,30 +2091,6 @@ def _measure_multiband_diurnal_addons(include_satellites: bool = True, natural_o
             "rate_hz": round(tot1090 / 32.0, 3),
         }
 
-    # Kurtosis-gated ITU radio-astronomy synchrotron ladder (49, 73.8, 151.5, 408.0 vs 446.5 MHz reference)
-    gd: dict = {}
-    for fm, key_fl in (
-        (49_000_000, "fl_49_db"),
-        (73_800_000, "fl_74_db"),
-        (151_500_000, "fl_151_db"),
-        (408_000_000, "fl_408_db"),
-        (446_500_000, "fl_446_db"),
-    ):
-        time.sleep(0.11)
-        iq_g, _ = capture_iq(fm, 2_048_000, 40.2, 1.3, f"gal{fm // 1_000_000}")
-        fl_g, ng_b = gaussian_kurtosis_floor_db(iq_g, nfft=1024, sk_max=0.20)
-        if not natural_only and fm == 446_500_000:
-            c446 = extract_coherent_narrowband_carriers(iq_g, 2_048_000.0, float(fm), min_snr_db=24.0, max_carriers=2)
-            if c446:
-                out.setdefault("local_lo_refs", []).extend(c446)
-        del iq_g
-        gd[key_fl] = round(fl_g, 3)
-        gd[f"{key_fl}_gauss_bins"] = ng_b
-    gd["diff_db"] = round(gd["fl_49_db"] - gd["fl_446_db"], 3)
-    gd["diff_74_db"] = round(gd["fl_74_db"] - gd["fl_446_db"], 3)
-    gd["diff_151_db"] = round(gd["fl_151_db"] - gd["fl_446_db"], 3)
-    gd["diff_408_db"] = round(gd["fl_408_db"] - gd["fl_446_db"], 3)
-    out["galactic_dicke"] = gd
     return out
 
 
@@ -2125,10 +2136,11 @@ def _measure_hf_skywave_epoch(
     for p in hf_pts:
         p["pll_locked"] = bool(p["floor_db"] >= ref_floor - 14.0)
     res: dict = {"utc": round(t_utc, 3), "bands": hf_pts}
-    locked_g = {p["f_mhz"]: p["gauss_floor_db"] for p in hf_pts if p["pll_locked"] and p.get("gauss_bins", 0) >= 16}
-    if 35.5 in locked_g and (26.5 in locked_g or 28.4 in locked_g):
-        low_vals = [locked_g[f] for f in (26.5, 28.4) if f in locked_g]
-        res["riometer_cna_db"] = round(float(locked_g[35.5] - np.mean(low_vals)), 3)
+    pure_g = {p["f_mhz"]: p["gauss_floor_db"] for p in hf_pts if p["pll_locked"] and p.get("gauss_bins", 0) >= 360}
+    ref_rio_f = 35.5 if 35.5 in pure_g else (31.3 if 31.3 in pure_g else None)
+    if ref_rio_f is not None and (26.5 in pure_g or 28.4 in pure_g):
+        low_vals = [pure_g[f] for f in (26.5, 28.4) if f in pure_g]
+        res["riometer_cna_db"] = round(float(pure_g[ref_rio_f] - np.mean(low_vals)), 3)
     if not natural_only and sky_carriers:
         res["hf_skywave_carriers"] = sky_carriers
     if include_multiband:
@@ -2591,9 +2603,9 @@ def _coherent_galactic_channels(epochs: list[dict]) -> list[tuple[str, bool]]:
     present: list[tuple[str, bool, dict[float, float]]] = []
     for key_g, low_vhf in cand_defs:
         mp = {float(e["utc"]): float(e["galactic_dicke"][key_g]) for e in epochs if isinstance(e.get("galactic_dicke"), dict) and key_g in e["galactic_dicke"]}
-        if len(mp) >= 8:
+        if len(mp) >= 5:
             vals = list(mp.values())
-            if (max(vals) - min(vals)) >= 0.12 and float(np.std(vals)) > 1e-6:
+            if (max(vals) - min(vals)) >= 0.10 and float(np.std(vals)) > 1e-6:
                 present.append((key_g, low_vhf, mp))
     if len(present) <= 1:
         return [(k, lv) for k, lv, _ in present]
@@ -2604,7 +2616,7 @@ def _coherent_galactic_channels(epochs: list[dict]) -> list[tuple[str, bool]]:
             if i_c == j_c:
                 continue
             shared_t = sorted(set(mpi) & set(mpj))
-            if len(shared_t) >= 8:
+            if len(shared_t) >= 5:
                 vi = np.array([mpi[t] for t in shared_t], dtype=np.float64)
                 vj = np.array([mpj[t] for t in shared_t], dtype=np.float64)
                 if float(np.std(vi)) > 1e-6 and float(np.std(vj)) > 1e-6 and float(np.corrcoef(vi, vj)[0, 1]) >= 0.25:
@@ -2623,17 +2635,23 @@ def _varpro_2d_surface_ll(
     min_sig2: float = 0.02,
     weight: float = 1.0,
     sharp_edge: bool = False,
+    ridge_lam: float = 0.0,
+    max_b: float = 0.0,
 ) -> np.ndarray:
-    """Chunked 2D non-negative Variable Projection log-likelihood over (n_lats, n_lons) for 1D time series y_vec."""
+    """Chunked 2D non-negative (optionally ridge-bounded) Variable Projection log-likelihood over (n_lats, n_lons)."""
     yc = y_vec - float(np.mean(y_vec))
+    pen = max(0.0, float(ridge_lam)) * float(len(y_vec))
     ss_2d = np.empty((n_lats, n_lons), dtype=np.float64)
     for r0 in range(0, n_lats, 64):
         r1 = min(n_lats, r0 + 64)
         g_b = block_fn(r0, r1)  # shape (r1 - r0, len(y_vec), n_lons)
         gc_b = g_b - np.mean(g_b, axis=1, keepdims=True)
-        bh_b = np.maximum(0.0, np.sum(yc[None, :, None] * gc_b, axis=1) / (np.sum(gc_b * gc_b, axis=1) + 1e-9))
+        gg_b = np.sum(gc_b * gc_b, axis=1)
+        bh_b = np.maximum(0.0, np.sum(yc[None, :, None] * gc_b, axis=1) / (gg_b + pen + 1e-9))
+        if max_b > 0.0:
+            bh_b = np.minimum(float(max_b), bh_b)
         res_b = yc[None, :, None] - bh_b[:, None, :] * gc_b
-        ss_2d[r0:r1] = np.sum(res_b * res_b, axis=1)
+        ss_2d[r0:r1] = np.sum(res_b * res_b, axis=1) + (pen * (bh_b * bh_b) if pen > 0.0 else 0.0)
     s_min = float(np.min(ss_2d))
     dof = max(1.0, float(len(y_vec) - 2))
     sig2_floor = max(1.0e-6, min(float(min_sig2), 0.0025 * float(np.var(yc)) + 1.0e-6)) if sharp_edge else float(min_sig2)
@@ -3167,10 +3185,12 @@ def solve_coldstart_nav(
                 met_eps.append((tu_m, float(m_50["ping_frames_6db"]), 1.0))
 
         has_fm_met = any(isinstance(e.get("vhf_meteor_fm"), dict) for e in iono_epochs)
-        if len(met_eps) >= 6 and (met_eps[-1][0] - met_eps[0][0]) >= 18000.0:
+        span_met_s = (met_eps[-1][0] - met_eps[0][0]) if len(met_eps) >= 2 else 0.0
+        if len(met_eps) >= 5 and span_met_s >= 4500.0:
             p_raw = [v for _, v, _ in met_eps]
             if (max(p_raw) - min(p_raw)) >= 3.0:
-                ts_m, v_m = circular_utc_voronoi_slots(met_eps, slot_hours=(1.0 if has_fm_met else 2.0))
+                w_m_spin = min(1.0, span_met_s / 18000.0)
+                ts_m, v_m = circular_utc_voronoi_slots(met_eps, slot_hours=(0.5 if span_met_s < 14400.0 else (1.0 if has_fm_met else 2.0)))
                 if len(ts_m) >= 4 and float(np.max(v_m) - np.min(v_m)) >= 0.8:
                     tau_m = _solar_tau_matrix(ts_m)
                     _, _, s_dec_sun, s_dec_apx, *_ = j2000_solar_gmst(ts_m)
@@ -3182,7 +3202,7 @@ def solve_coldstart_nav(
                             v_m,
                             lambda r0, r1: 0.72 * np.maximum(0.0, slat_v[r0:r1, None, None] * s_dec_apx[None, :, None] + clat_v[r0:r1, None, None] * (c_dec_apx[:, None] * cos_apx_h)[None, :, :])
                             + 0.28 * np.maximum(0.0, slat_v[r0:r1, None, None] * s_dec_sun[None, :, None] + clat_v[r0:r1, None, None] * (c_dec_sun[:, None] * cos_sun_h)[None, :, :]),
-                            len(lats), len(lons), min_sig2=max(1.5, float(np.mean(v_m))),
+                            len(lats), len(lons), min_sig2=max(1.5, float(np.mean(v_m))), weight=w_m_spin,
                         )
                     else:
                         ym_log = np.log1p(v_m)
@@ -3199,16 +3219,33 @@ def solve_coldstart_nav(
                             res_mb = ym_c[None, :, None] - bh_mb[:, None, :] * gc_mb
                             ss_met_2d[r0:r1] = np.sum(res_mb * res_mb, axis=1)
                         sm_min = float(np.min(ss_met_2d))
-                        ll_met_2d += -0.5 * (ss_met_2d - sm_min) / max(0.06, sm_min / max(1.0, float(len(ym_log) - 2)))
+                        ll_met_2d += -0.5 * w_m_spin * (ss_met_2d - sm_min) / max(0.06, sm_min / max(1.0, float(len(ym_log) - 2)))
                     stacked_layers.append("vhf_meteor_apex_rate")
 
-        if len(met_tau_eps) >= 6 and (met_tau_eps[-1][0] - met_tau_eps[0][0]) >= 18000.0:
+        span_mt_s = (met_tau_eps[-1][0] - met_tau_eps[0][0]) if len(met_tau_eps) >= 2 else 0.0
+        if len(met_tau_eps) >= 2 and span_mt_s < 14400.0:
+            # Fast 15-180 min spin-up sector prior from absolute underdense ambipolar diffusion decay tau (45 ms dawn Apex vs 280 ms dusk Antapex)
+            med_neg_ln = float(np.median([r[1] for r in met_tau_eps]))
+            med_tau_ms = math.exp(-med_neg_ln)
+            s_apx_est = float(np.clip(math.log(135.0 / max(15.0, med_tau_ms)) / 1.5, -0.85, 0.90))
+            t_med_mt = np.array([float(np.median([r[0] for r in met_tau_eps]))], dtype=np.float64)
+            tau_med0 = _solar_tau_matrix(t_med_mt)[0]
+            s_da_0 = float(j2000_solar_gmst(t_med_mt)[3][0])
+            c_da_0 = math.sqrt(max(0.0, 1.0 - s_da_0 * s_da_0))
+            sh_apx_0 = slat_v[:, None] * s_da_0 + clat_v[:, None] * (c_da_0 * np.cos(tau_med0 - 0.5 * math.pi))[None, :]
+            w_abs_mt = max(0.0, 1.0 - span_mt_s / 14400.0) * min(2.0, 0.45 * len(met_tau_eps))
+            ll_abs_mt = -0.5 * w_abs_mt * ((sh_apx_0 - s_apx_est) / 0.45) ** 2
+            ll_met_2d += ll_abs_mt - float(np.max(ll_abs_mt))
+            if "vhf_meteor_diffusion_decay" not in stacked_layers:
+                stacked_layers.append("vhf_meteor_diffusion_decay")
+
+        if len(met_tau_eps) >= 4 and span_mt_s >= 2700.0:
             ts_mt, y_mt = (
                 (np.array([r[0] for r in met_tau_eps], dtype=np.float64), np.array([r[1] for r in met_tau_eps], dtype=np.float64))
                 if len(met_tau_eps) <= 144
                 else circular_utc_voronoi_slots(met_tau_eps, slot_hours=0.25)
             )
-            if len(ts_mt) >= 5 and float(np.max(y_mt) - np.min(y_mt)) >= 0.35:
+            if len(ts_mt) >= 4 and float(np.max(y_mt) - np.min(y_mt)) >= 0.25:
                 tau_mt = _solar_tau_matrix(ts_mt)
                 _, _, _, s_da_t, *_ = j2000_solar_gmst(ts_mt)
                 c_da_t = np.sqrt(np.maximum(0.0, 1.0 - s_da_t * s_da_t))
@@ -3216,9 +3253,10 @@ def solve_coldstart_nav(
                 ll_met_2d += _varpro_2d_surface_ll(
                     y_mt,
                     lambda r0, r1: np.maximum(0.0, slat_v[r0:r1, None, None] * s_da_t[None, :, None] + clat_v[r0:r1, None, None] * (c_da_t[:, None] * cos_apx_t)[None, :, :]),
-                    len(lats), len(lons), min_sig2=0.02,
+                    len(lats), len(lons), min_sig2=0.02, weight=min(1.0, span_mt_s / 14400.0), ridge_lam=0.0005, max_b=3.5,
                 )
-                stacked_layers.append("vhf_meteor_diffusion_decay")
+                if "vhf_meteor_diffusion_decay" not in stacked_layers:
+                    stacked_layers.append("vhf_meteor_diffusion_decay")
 
     # Layer S1 (Opportunistic): Coherent Skywave Terminator Phase-Path Doppler + Parasitic LO Crystal Deskew (skipped under --natural-only)
     ll_skydop_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
@@ -3269,18 +3307,21 @@ def solve_coldstart_nav(
             for idx_e in sorted(ep_dfs):
                 skydop_rows.append((float(iono_epochs[idx_e]["utc"]), float(np.median(ep_dfs[idx_e])), float(len(ep_dfs[idx_e]))))
 
-        if len(skydop_rows) >= 5 and (skydop_rows[-1][0] - skydop_rows[0][0]) >= 14400.0:
+        span_sd_s = (skydop_rows[-1][0] - skydop_rows[0][0]) if len(skydop_rows) >= 2 else 0.0
+        if len(skydop_rows) >= 4 and span_sd_s >= 2700.0:
             ts_sd, df_sd = (
                 (np.array([r[0] for r in skydop_rows], dtype=np.float64), np.array([r[1] for r in skydop_rows], dtype=np.float64))
                 if len(skydop_rows) <= 144
                 else circular_utc_voronoi_slots(skydop_rows, slot_hours=0.25)
             )
-            if len(ts_sd) >= 5 and float(np.max(df_sd) - np.min(df_sd)) >= 0.45:
+            if len(ts_sd) >= 4 and float(np.max(df_sd) - np.min(df_sd)) >= 0.35:
                 dm_grids = np.stack([chapman_muf_grid(float(t_s), lats, lons)[1] for t_s in ts_sd], axis=1)
+                w_sd_spin = 1.5 * min(1.0, span_sd_s / 14400.0)
                 ll_skydop_2d = _varpro_2d_surface_ll(
                     df_sd,
                     lambda r0, r1: dm_grids[r0:r1],
-                    len(lats), len(lons), min_sig2=0.012, weight=1.5, sharp_edge=True,
+                    len(lats), len(lons), min_sig2=0.012, weight=w_sd_spin, sharp_edge=(span_sd_s >= 10800.0),
+                    ridge_lam=(0.002 if span_sd_s < 10800.0 else 0.0), max_b=2.5,
                 )
                 stacked_layers.append("hf_skywave_terminator_doppler")
 
@@ -3339,10 +3380,11 @@ def solve_coldstart_nav(
             p1090_raw.append((tu, tot_f / max(1.0, dur_s), dur_s))
             if "wick_k4_p90" in b1:
                 k4_raw.append((tu, float(b1["wick_k4_p90"]), dur_s))
-    if (not natural_only) and len(p1090_raw) >= 6 and (p1090_raw[-1][0] - p1090_raw[0][0]) >= 18000.0:
-        ts_a, rate_a = circular_utc_voronoi_slots(p1090_raw, slot_hours=2.0)
+    span_1090_s = (p1090_raw[-1][0] - p1090_raw[0][0]) if len(p1090_raw) >= 2 else 0.0
+    if (not natural_only) and len(p1090_raw) >= 5 and span_1090_s >= 4500.0:
+        ts_a, rate_a = circular_utc_voronoi_slots(p1090_raw, slot_hours=(0.5 if span_1090_s < 14400.0 else 2.0))
         if len(ts_a) >= 4 and float(np.max(rate_a) - np.min(rate_a)) >= 0.40:
-            ll_diurnal_lon += varpro_template_ll(np.sqrt(rate_a + 0.05), _diurnal_1090_template(_solar_tau_matrix(ts_a)))
+            ll_diurnal_lon += min(1.0, span_1090_s / 18000.0) * varpro_template_ll(np.sqrt(rate_a + 0.05), _diurnal_1090_template(_solar_tau_matrix(ts_a)))
             stacked_layers.append("lband_1090m_diurnal")
     if (not natural_only) and len(k4_raw) >= 8 and (k4_raw[-1][0] - k4_raw[0][0]) >= 21600.0:
         ts_k, k4_v = circular_utc_voronoi_slots(k4_raw, slot_hours=2.0)
@@ -3351,8 +3393,12 @@ def solve_coldstart_nav(
 
     # Layer N1 (100% Natural): Kurtosis-Excised Cosmic-Noise Riometer D-Region Lyman-Alpha Absorption
     ll_rio_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
-    rio_rows = [(float(e["utc"]), float(e["riometer_cna_db"]), 1.0) for e in iono_epochs if "riometer_cna_db" in e]
-    if len(rio_rows) >= 6 and (rio_rows[-1][0] - rio_rows[0][0]) >= 18000.0:
+    # Reject riometer_cna_db if 35.5 MHz reference band was contaminated (<50% Gaussian bins) or exhibits >0.32 dB startup jitter
+    ref35_bins = [int(b["gauss_bins"]) for e in iono_epochs for b in (e.get("bands") or []) if b.get("f_mhz") == 35.5 and "gauss_bins" in b]
+    ref35_fls = [float(b["gauss_floor_db"]) for e in iono_epochs for b in (e.get("bands") or []) if b.get("f_mhz") == 35.5 and "gauss_floor_db" in b]
+    rio_ref_clean = (not ref35_bins or float(np.mean(ref35_bins)) >= 360.0) and (len(ref35_fls) < 6 or float(np.std(ref35_fls)) <= 0.32)
+    rio_rows = [(float(e["utc"]), float(e["riometer_cna_db"]), 1.0) for e in iono_epochs if rio_ref_clean and "riometer_cna_db" in e]
+    if len(rio_rows) >= 6 and (rio_rows[-1][0] - rio_rows[0][0]) >= 54000.0:
         ts_r, y_r = (
             (np.array([r[0] for r in rio_rows], dtype=np.float64), np.array([r[1] for r in rio_rows], dtype=np.float64))
             if len(rio_rows) <= 144
@@ -3367,51 +3413,109 @@ def solve_coldstart_nav(
             ll_rio_2d = _varpro_2d_surface_ll(y_r, _cna_blk, len(lats), len(lons), min_sig2=0.015, weight=1.0)
             stacked_layers.append("natural_cosmic_riometer_cna")
 
-    # Layer N2 (100% Natural): Multi-Band ITU Radio-Astronomy Galactic Synchrotron Ladder
-    coh_gal_chans = _coherent_galactic_channels(iono_epochs)
+    # Layer N2 (100% Natural): Co-Timed Gaussian-Pure Upper-HF & Radio-Astronomy Galactic Synchrotron Consensus Stack
     gal_eps = [(float(e["utc"]), float(e["galactic_dicke"]["diff_db"])) for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict) and "diff_db" in e["galactic_dicke"]]
     ll_gal_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
-    if coh_gal_chans:
+    gal_series_cands: list[tuple[str, bool, list[tuple[float, float]]]] = []
+
+    # Group A: Co-timed upper-HF Gaussian cosmic window (26.5..29.0 MHz regressed against cleanest >=31 MHz HF thermal reference)
+    hf_g_eps = [e for e in iono_epochs if any("gauss_floor_db" in b and b.get("pll_locked", True) for b in (e.get("bands") or []))]
+    if len(hf_g_eps) >= 5 and (float(hf_g_eps[-1]["utc"]) - float(hf_g_eps[0]["utc"])) >= 2700.0:
+        f_all_hf = sorted({float(b["f_mhz"]) for e in hf_g_eps for b in e.get("bands", []) if b.get("pll_locked", True) and "gauss_floor_db" in b})
+        pure_hf_series: list[tuple[float, np.ndarray]] = []
+        for fm_h in f_all_hf:
+            if all(any(float(b["f_mhz"]) == fm_h and "gauss_floor_db" in b for b in e.get("bands", [])) for e in hf_g_eps):
+                g_cnts = [next(int(b.get("gauss_bins", 700)) for b in e["bands"] if float(b["f_mhz"]) == fm_h) for e in hf_g_eps]
+                if float(np.mean(g_cnts)) >= 360.0:
+                    pure_hf_series.append((fm_h, np.array([next(float(b["gauss_floor_db"]) for b in e["bands"] if float(b["f_mhz"]) == fm_h) for e in hf_g_eps], dtype=np.float64)))
+        if len(pure_hf_series) >= 2 and pure_hf_series[-1][0] >= 30.5:
+            f_ref_h, y_ref_h = pure_hf_series[-1]
+            ts_hf_g = [float(e["utc"]) for e in hf_g_eps]
+            for fm_h, yf_h in pure_hf_series[:-1]:
+                if fm_h <= 29.0 and (f_ref_h - fm_h) >= 2.0 and float(np.std(y_ref_h)) > 1e-6:
+                    yd_h = yf_h - np.polyval(np.polyfit(y_ref_h, yf_h, 1), y_ref_h)
+                    gal_series_cands.append((f"hf_gauss_{fm_h}M", True, list(zip(ts_hf_g, yd_h.tolist()))))
+
+    # Group B: VHF/UHF Dicke continuum ladder (regressed against co-timed 446.5 MHz when raw floors + >=50% Gaussian purity exist, else coherent diff_*_db)
+    raw_gd_eps = [e for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict) and "fl_446_db" in e["galactic_dicke"]]
+    used_raw_gd = False
+    if len(raw_gd_eps) >= 5 and (float(raw_gd_eps[-1]["utc"]) - float(raw_gd_eps[0]["utc"])) >= 2700.0:
+        has_bin_tags = any("fl_49_db_gauss_bins" in e["galactic_dicke"] or "fl_74_db_gauss_bins" in e["galactic_dicke"] for e in raw_gd_eps)
+        if has_bin_tags:
+            used_raw_gd = True
+            y446_r = np.array([float(e["galactic_dicke"]["fl_446_db"]) for e in raw_gd_eps], dtype=np.float64)
+            ts_gd_r = [float(e["utc"]) for e in raw_gd_eps]
+            for fl_k, lv_k in (("fl_49_db", True), ("fl_74_db", True), ("fl_151_db", False), ("fl_408_db", False)):
+                if all(fl_k in e["galactic_dicke"] for e in raw_gd_eps):
+                    nb_r = [int(e["galactic_dicke"].get(f"{fl_k}_gauss_bins", 700)) for e in raw_gd_eps]
+                    if float(np.mean(nb_r)) >= 360.0 and float(np.std(y446_r)) > 1e-6:
+                        yk_r = np.array([float(e["galactic_dicke"][fl_k]) for e in raw_gd_eps], dtype=np.float64)
+                        yd_r = yk_r - np.polyval(np.polyfit(y446_r, yk_r, 1), y446_r)
+                        # Above 140 MHz an omni antenna sees <60 K Galactic swing (<0.22 dB); larger std is thermal/RFI drift
+                        if (not lv_k) and float(np.std(yd_r)) > 0.25:
+                            continue
+                        gal_series_cands.append((fl_k, lv_k, list(zip(ts_gd_r, yd_r.tolist()))))
+    if not used_raw_gd:
+        for key_g, low_vhf in _coherent_galactic_channels(iono_epochs):
+            g_rows = [(float(e["utc"]), float(e["galactic_dicke"][key_g])) for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict) and key_g in e["galactic_dicke"]]
+            if len(g_rows) >= 5 and (g_rows[-1][0] - g_rows[0][0]) >= 2700.0:
+                gal_series_cands.append((key_g, low_vhf, g_rows))
+
+    if gal_series_cands:
         _, t_ant_map = _galactic_synchrotron_sky_map(lats)
-        w_gal = (1.0 / math.sqrt(len(coh_gal_chans))) if len(valid_passes) < 2 else (0.5 / math.sqrt(len(coh_gal_chans)))
-        gal_added = False
-        for key_g, low_vhf in coh_gal_chans:
-            g_ch_rows = [(float(e["utc"]), float(e["galactic_dicke"][key_g])) for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict) and key_g in e["galactic_dicke"]]
-            if len(g_ch_rows) < 8 or (g_ch_rows[-1][0] - g_ch_rows[0][0]) < 25200.0:
-                continue
-            if len(g_ch_rows) <= 48:
+        eval_surfaces: list[tuple[str, bool, float, float, np.ndarray]] = []
+        max_gal_span_s = max((rows[-1][0] - rows[0][0]) for _, _, rows in gal_series_cands)
+        for nm_g, low_vhf, g_ch_rows in gal_series_cands:
+            span_ch_s = g_ch_rows[-1][0] - g_ch_rows[0][0]
+            if len(g_ch_rows) <= 64:
                 gmst_sl = np.array([float(j2000_solar_gmst(tu_g)[0]) % (2.0 * math.pi) for tu_g, _ in g_ch_rows], dtype=np.float64)
                 y_gal = np.array([df_g for _, df_g in g_ch_rows], dtype=np.float64)
-                enough_sid = len({int((math.degrees(g) % 360.0) // 30.0) for g in gmst_sl}) >= 4
+                enough_sid = len(g_ch_rows) >= 5 and span_ch_s >= 2700.0
             else:
                 sid_buckets: dict[int, list[tuple[float, float]]] = {}
                 for tu_g, df_g in g_ch_rows:
                     gmst_r_g = float(j2000_solar_gmst(tu_g)[0])
                     sid_buckets.setdefault(int((math.degrees(gmst_r_g) % 360.0) // 7.5), []).append((gmst_r_g, df_g))
-                enough_sid = len(sid_buckets) >= 6
+                enough_sid = len(sid_buckets) >= 5
                 gmst_sl = np.array(
                     [math.atan2(np.mean([math.sin(x[0]) for x in sid_buckets[k]]), np.mean([math.cos(x[0]) for x in sid_buckets[k]])) % (2.0 * math.pi) for k in sorted(sid_buckets)],
                     dtype=np.float64,
                 )
                 y_gal = np.array([np.mean([x[1] for x in sid_buckets[k]]) for k in sorted(sid_buckets)], dtype=np.float64)
-            if enough_sid:
-                min_sw = 0.20 if low_vhf else 0.12
-                if float(np.max(y_gal) - np.min(y_gal)) >= min_sw:
-                    f_idx = ((gmst_sl[:, None] + lons_rad[None, :]) % (2.0 * math.pi)) * (72.0 / (2.0 * math.pi))
-                    i0_g = np.floor(f_idx).astype(np.int32) % 72
-                    i1_g = (i0_g + 1) % 72
-                    fr_g = f_idx - np.floor(f_idx)
-                    ll_gal_2d += _varpro_2d_surface_ll(
-                        y_gal,
-                        lambda r0, r1, _lv=low_vhf, _i0=i0_g, _i1=i1_g, _fr=fr_g: (
-                            np.log1p(0.85 * ((1.0 - _fr)[None, :, :] * t_ant_map[r0:r1][:, _i0] + _fr[None, :, :] * t_ant_map[r0:r1][:, _i1]))
-                            if _lv
-                            else ((1.0 - _fr)[None, :, :] * t_ant_map[r0:r1][:, _i0] + _fr[None, :, :] * t_ant_map[r0:r1][:, _i1])
-                        ),
-                        len(lats), len(lons), min_sig2=0.015, weight=w_gal,
-                    )
-                    gal_added = True
-        if gal_added:
+            if enough_sid and float(np.max(y_gal) - np.min(y_gal)) >= (0.14 if low_vhf else 0.10):
+                f_idx = ((gmst_sl[:, None] + lons_rad[None, :]) % (2.0 * math.pi)) * (72.0 / (2.0 * math.pi))
+                i0_g = np.floor(f_idx).astype(np.int32) % 72
+                i1_g = (i0_g + 1) % 72
+                fr_g = f_idx - np.floor(f_idx)
+                r_decay = max(0.0, 1.0 - span_ch_s / 61200.0)
+                ll_b = _varpro_2d_surface_ll(
+                    y_gal,
+                    lambda r0, r1, _lv=low_vhf, _i0=i0_g, _i1=i1_g, _fr=fr_g: (
+                        np.log1p(0.85 * ((1.0 - _fr)[None, :, :] * t_ant_map[r0:r1][:, _i0] + _fr[None, :, :] * t_ant_map[r0:r1][:, _i1]))
+                        if _lv
+                        else ((1.0 - _fr)[None, :, :] * t_ant_map[r0:r1][:, _i0] + _fr[None, :, :] * t_ant_map[r0:r1][:, _i1])
+                    ),
+                    len(lats), len(lons), min_sig2=0.015, weight=min(1.0, span_ch_s / 14400.0),
+                    ridge_lam=((0.00035 if low_vhf else 0.0008) * r_decay), max_b=(5.5 if low_vhf else 3.0),
+                )
+                ib_g, jb_g = np.unravel_index(int(np.argmax(ll_b)), ll_b.shape)
+                eval_surfaces.append((nm_g, low_vhf, float(lats[ib_g]), float(lons[jb_g]), ll_b))
+
+        if eval_surfaces:
+            if len(eval_surfaces) >= 3:
+                degs_g = [
+                    sum(1 for j_e in range(len(eval_surfaces)) if i_e != j_e and geodesic_distance_km(eval_surfaces[i_e][2], eval_surfaces[i_e][3], eval_surfaces[j_e][2], eval_surfaces[j_e][3]) <= 3200.0)
+                    for i_e in range(len(eval_surfaces))
+                ]
+                max_dg = max(degs_g)
+                kept_g = [ev for ev, dg in zip(eval_surfaces, degs_g) if (dg == max_dg if max_dg >= 1 else True)]
+                if max_dg == 1 and len(kept_g) > 2 and any(ev[0].startswith("hf_gauss_") for ev in kept_g):
+                    kept_g = [ev for ev in kept_g if ev[0].startswith("hf_gauss_")]
+            else:
+                kept_g = eval_surfaces
+            w_gal = (1.0 / math.sqrt(len(kept_g))) if len(valid_passes) < 2 else (0.5 / math.sqrt(len(kept_g)))
+            for _, _, _, _, ll_b in kept_g:
+                ll_gal_2d += w_gal * ll_b
             stacked_layers.append("natural_galactic_synchrotron")
 
     # Layer N3 (100% Natural): Dispersed Lightning Sferic Tweek Waveguide Cutoff Step
@@ -7296,12 +7400,33 @@ def run_survey(args: argparse.Namespace) -> dict:
         with contextlib.suppress(Exception):
             iono_epochs = json.loads(hf_file.read_text(encoding="utf-8")).get("ionosphere_epochs", [])
 
+    conv_history: list[dict] = []
+    if status_file.is_file():
+        with contextlib.suppress(Exception):
+            conv_history = list(json.loads(status_file.read_text(encoding="utf-8")).get("convergence_history", []))
+
+    use_spinup = not bool(getattr(args, "no_spinup", False))
     t_start = time.time()
     t_end = t_start + float(args.hours) * 3600.0
-    hf_int_s = max(300.0, float(args.hf_interval_min) * 60.0)
+    hf_int_s = max(120.0, float(args.hf_interval_min) * 60.0)
     cl_int_s = max(2700.0, float(args.cluster_interval_hr) * 3600.0)
     cl_win_s = 2520.0
     last_ppm = float(ppm_arg) if ppm_arg is not None else 0.0
+
+    def _archive_span_hr() -> float:
+        if len(iono_epochs) < 2:
+            return 0.0
+        return max(0.0, (float(iono_epochs[-1].get("utc", 0.0)) - float(iono_epochs[0].get("utc", 0.0))) / 3600.0)
+
+    def _current_hf_interval_s() -> float:
+        if not use_spinup:
+            return hf_int_s
+        sp_hr = _archive_span_hr()
+        if sp_hr < 1.0:
+            return min(hf_int_s, 180.0)
+        if sp_hr < 3.0:
+            return min(hf_int_s, 360.0)
+        return hf_int_s
 
     next_hf_t = t_start
     cluster_idx = len({p.name.split("_")[1] for p in out_dir.glob("pass_c*_p*.json") if "_" in p.name})
@@ -7310,33 +7435,54 @@ def run_survey(args: argparse.Namespace) -> dict:
     cooldown_until = 0.0
     last_solve_t = 0.0
 
-    _log(f"Started survey campaign hours={args.hours} hf_min={args.hf_interval_min} cl_hr={args.cluster_interval_hr} no_sats={no_sats}")
+    _log(f"Started survey campaign hours={args.hours} hf_min={args.hf_interval_min} cl_hr={args.cluster_interval_hr} no_sats={no_sats} spinup={use_spinup}")
+    if use_spinup and not iono_epochs:
+        with contextlib.suppress(Exception):
+            _log("Pre-warming receiver silicon for 30s before initial spin-up burst...")
+            prewarm_receiver(408_000_000, 2_048_000, 40.2, 30.0)
 
     def _update_solution_and_status(force_solve: bool = False) -> dict:
         nonlocal last_solve_t
         pass_paths = [] if no_sats else sorted(out_dir.glob("pass_c*_p*.json"))
         now_s = time.time()
-        ready_to_solve = hf_file.is_file() and ((len(iono_epochs) >= 4) if no_sats else (len(pass_paths) >= 2))
-        if ready_to_solve and (force_solve or (now_s - last_solve_t) >= 1800.0):
+        sp_hr = _archive_span_hr()
+        solve_cad_s = 180.0 if (use_spinup and sp_hr < 1.0) else (600.0 if (use_spinup and sp_hr < 3.0) else 1800.0)
+        ready_to_solve = hf_file.is_file() and ((len(iono_epochs) >= 3) if no_sats else (len(pass_paths) >= 2 or len(iono_epochs) >= 4))
+        if ready_to_solve and (force_solve or (now_s - last_solve_t) >= solve_cad_s):
             try:
                 sol_obj = solve_coldstart_nav(
                     str(hf_file), [str(p) for p in pass_paths], no_satellites=no_sats, no_pilot=bool(getattr(args, "no_pilot", False)), natural_only=nat_only
                 )
                 _atomic_write_json(sol_file, sol_obj)
                 last_solve_t = now_s
-                _log(f"Updated live_solution.json: passes={len(pass_paths)} hf={len(iono_epochs)} map=({sol_obj.get('map_lat_deg')}, {sol_obj.get('map_lon_deg')}) hemi_p={sol_obj.get('hemisphere_probability')}")
+                conv_history.append({
+                    "utc": round(now_s, 1),
+                    "archive_hours": round(sp_hr, 3),
+                    "epochs": len(iono_epochs),
+                    "passes": len(pass_paths),
+                    "map_lat_deg": sol_obj.get("map_lat_deg"),
+                    "map_lon_deg": sol_obj.get("map_lon_deg"),
+                    "uncertainty_1sigma_km": sol_obj.get("uncertainty_1sigma_km"),
+                    "hemisphere_probability": sol_obj.get("hemisphere_probability"),
+                    "stacked_layers": sol_obj.get("stacked_layers", []),
+                })
+                del conv_history[:-96]
+                _log(f"Updated live_solution.json: passes={len(pass_paths)} hf={len(iono_epochs)} span={sp_hr:.2f}h map=({sol_obj.get('map_lat_deg')}, {sol_obj.get('map_lon_deg')}) unc_km={sol_obj.get('uncertainty_1sigma_km')} hemi_p={sol_obj.get('hemisphere_probability')}")
             except Exception as exc:
                 _log(f"Solver update error: {exc}")
         st_obj = {
             "started_utc": round(t_start, 3),
             "target_end_utc": round(t_end, 3),
             "elapsed_hours": round((time.time() - t_start) / 3600.0, 3),
+            "archive_span_hours": round(sp_hr, 3),
+            "current_hf_interval_min": round(_current_hf_interval_s() / 60.0, 2),
             "remaining_hours": round(max(0.0, t_end - time.time()) / 3600.0, 3),
             "hf_epochs_recorded": len(iono_epochs),
             "leo_passes_recorded": len(pass_paths),
             "clusters_completed": cluster_idx,
             "last_ppm": round(last_ppm, 5),
             "has_live_solution": sol_file.is_file(),
+            "convergence_history": conv_history,
         }
         try:
             _atomic_write_json(status_file, st_obj)
@@ -7358,7 +7504,7 @@ def run_survey(args: argparse.Namespace) -> dict:
                 ep = _measure_hf_skywave_epoch(include_satellites=(not no_sats), natural_only=nat_only)
                 iono_epochs.append(ep)
                 _atomic_write_json(hf_file, {"ionosphere_epochs": iono_epochs})
-                next_hf_t = max(now + 60.0, next_hf_t + hf_int_s)
+                next_hf_t = max(now + 45.0, next_hf_t + _current_hf_interval_s())
                 summary = [(b["f_mhz"], b["p95_excess_db"], b.get("p99_excess_db"), b.get("bins_above_6db")) for b in ep["bands"] if b["pll_locked"] and (b["p95_excess_db"] >= 2.0 or b.get("bins_above_6db", 0) >= 6)]
                 _log(
                     f"Recorded epoch #{len(iono_epochs)}: hf_active={summary} "
@@ -7454,7 +7600,7 @@ def run_survey(args: argparse.Namespace) -> dict:
 
 
 def solve_selftest(_args: argparse.Namespace) -> dict:
-    """Hardware-free synthetic verification across all unified navigation, interferometry, SLAM, sensing, gravimetry, and cosmography engines."""
+    """Closed-loop algebraic unit tests synthesized from the file's own forward models (not empirical RF benchmarks)."""
     rng = np.random.default_rng(42)
     f_ref = 1_626_416_666.67
 
@@ -7470,7 +7616,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
     tr = fit_tracks_and_invert_orbit(bursts, lat_g)["tracks"][0]
     ok_grav = (tr["n_bursts"] >= 50) and (abs(tr["gm_ratio"] - 1.0) < 0.02) and (abs(tr["spherical_free_altitude_km"] - 780.0) < 35.0)
 
-    # 2) Nine-site zero-geography cold-start suite synthesized from the 24-hour spherical Chapman ODE + celestial drift
+    # 2) Closed-loop synthetic forward-model unit tests (not field measurements)
     band_grid = [24.8, 25.9, 26.5, 27.185, 28.4, 29.6, 31.3, 35.5]
 
     def _synth_chapman_epoch(ts_ep: float, lat_s: float, lon_s: float) -> dict:
@@ -7485,17 +7631,17 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
         }
 
     cases = [
-        {"site": "Socorro_NorthAmerica_Dusk_780km_11Pearls", "lat": 34.08, "lon": -107.62, "t1": 1_704_329_400.0, "t2": 1_704_331_200.0, "t_aux": 1_704_288_000.0, "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
-        {"site": "Munich_Europe_Descending_Dusk_780km_11Pearls", "lat": 48.14, "lon": 11.58, "t1": 1_700_063_400.0, "t2": 1_700_065_200.0, "t_aux": 1_700_024_400.0, "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": True},
-        {"site": "Wellington_SouthHemisphere_1050km_12Pearls", "lat": -41.29, "lon": 174.78, "t1": 1_704_359_400.0, "t2": 1_704_361_500.0, "t_aux": 1_704_316_200.0, "n_pearls": 12, "h_km": 1050.0, "inc_deg": 87.9, "descending": False},
-        {"site": "Tokyo_Daytime_MidMorning_550km_53deg_11Pearls", "lat": 35.68, "lon": 139.69, "t1": 1_704_327_600.0, "t2": 1_704_329_400.0, "t_aux": 1_704_360_000.0, "n_pearls": 11, "h_km": 550.0, "inc_deg": 53.0, "descending": False},
-        {"site": "Santiago_MultiPlane_2WalkerClusters_780km_11Pearls", "lat": -33.45, "lon": -70.67, "t1": 1_704_325_800.0, "t2": 1_704_327_600.0, "t_aux": 1_704_293_400.0, "t_plane2": 1_704_340_200.0, "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
-        {"site": "Denver_IndoorWhip_HFDeaf_MultiBandFusion_780km_11Pearls", "lat": 39.74, "lon": -104.99, "t1": 1_704_315_000.0, "t2": 1_704_316_800.0, "t_aux": 1_704_358_200.0, "hf_deaf_multiband": True, "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
-        {"site": "Boulder_Equinox_ZeroSatellite_ZeroCrystal_PureNaturalSky", "lat": 40.01, "lon": -105.27, "t1": 1_710_921_600.0, "t2": 1_710_923_400.0, "t_aux": 1_710_964_800.0, "no_satellites": True, "natural_only": True, "hf_active_24h": True, "n_pearls": 0, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
-        {"site": "Hobart_PureGalacticAndMeteor_HFDeaf_ZeroSatellite_ZeroCrystal", "lat": -42.88, "lon": 147.33, "t1": 1_704_315_000.0, "t2": 1_704_316_800.0, "t_aux": 1_704_358_200.0, "no_satellites": True, "natural_only": True, "hf_active_24h": False, "n_pearls": 0, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
-        {"site": "Reykjavik_StrictZeroManmade_NaturalStack_Sub35km", "lat": 52.10, "lon": -21.90, "t1": 1_704_300_000.0, "t2": 1_704_301_800.0, "t_aux": 1_704_343_200.0, "no_satellites": True, "natural_only": True, "strict_natural_stack": True, "n_pearls": 0, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
-        {"site": "Austin_SingleSDR_StackedNoSat_NoPilot_Sub35km", "lat": 30.27, "lon": -97.74, "t1": 1_704_300_000.0, "t2": 1_704_301_800.0, "t_aux": 1_704_343_200.0, "no_satellites": True, "no_pilot": True, "stacked_nosat_sdr": True, "n_pearls": 0, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
-        {"site": "Lisbon_CrystalFree_NoPilot_ThermalRamp_780km_11Pearls", "lat": 38.72, "lon": -9.14, "t1": 1_704_301_200.0, "t2": 1_704_303_000.0, "t_aux": 1_704_265_200.0, "no_pilot": True, "thermal_drift_hz_s": 3.2, "uncal_offset_hz": 54_000.0, "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
+        {"site": "synth_unit_01_asc_dusk_780km_11p", "lat": 34.08, "lon": -107.62, "t1": 1_704_329_400.0, "t2": 1_704_331_200.0, "t_aux": 1_704_288_000.0, "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
+        {"site": "synth_unit_02_desc_dusk_780km_11p", "lat": 48.14, "lon": 11.58, "t1": 1_700_063_400.0, "t2": 1_700_065_200.0, "t_aux": 1_700_024_400.0, "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": True},
+        {"site": "synth_unit_03_south_1050km_12p", "lat": -41.29, "lon": 174.78, "t1": 1_704_359_400.0, "t2": 1_704_361_500.0, "t_aux": 1_704_316_200.0, "n_pearls": 12, "h_km": 1050.0, "inc_deg": 87.9, "descending": False},
+        {"site": "synth_unit_04_midinc_550km_53deg_11p", "lat": 35.68, "lon": 139.69, "t1": 1_704_327_600.0, "t2": 1_704_329_400.0, "t_aux": 1_704_360_000.0, "n_pearls": 11, "h_km": 550.0, "inc_deg": 53.0, "descending": False},
+        {"site": "synth_unit_05_two_plane_south_780km_11p", "lat": -33.45, "lon": -70.67, "t1": 1_704_325_800.0, "t2": 1_704_327_600.0, "t_aux": 1_704_293_400.0, "t_plane2": 1_704_340_200.0, "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
+        {"site": "synth_unit_06_hf_muted_multiband_780km_11p", "lat": 39.74, "lon": -104.99, "t1": 1_704_315_000.0, "t2": 1_704_316_800.0, "t_aux": 1_704_358_200.0, "hf_deaf_multiband": True, "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
+        {"site": "synth_unit_07_equinox_nosat_galactic", "lat": 40.01, "lon": -105.27, "t1": 1_710_921_600.0, "t2": 1_710_923_400.0, "t_aux": 1_710_964_800.0, "no_satellites": True, "natural_only": True, "hf_active_24h": True, "n_pearls": 0, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
+        {"site": "synth_unit_08_south_nosat_galactic", "lat": -42.88, "lon": 147.33, "t1": 1_704_315_000.0, "t2": 1_704_316_800.0, "t_aux": 1_704_358_200.0, "no_satellites": True, "natural_only": True, "hf_active_24h": False, "n_pearls": 0, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
+        {"site": "synth_unit_09_nosat_natural_stack", "lat": 52.10, "lon": -21.90, "t1": 1_704_300_000.0, "t2": 1_704_301_800.0, "t_aux": 1_704_343_200.0, "no_satellites": True, "natural_only": True, "strict_natural_stack": True, "n_pearls": 0, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
+        {"site": "synth_unit_10_nosat_nopilot_stack", "lat": 30.27, "lon": -97.74, "t1": 1_704_300_000.0, "t2": 1_704_301_800.0, "t_aux": 1_704_343_200.0, "no_satellites": True, "no_pilot": True, "stacked_nosat_sdr": True, "n_pearls": 0, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
+        {"site": "synth_unit_11_nopilot_thermal_ramp_11p", "lat": 38.72, "lon": -9.14, "t1": 1_704_301_200.0, "t2": 1_704_303_000.0, "t_aux": 1_704_265_200.0, "no_pilot": True, "thermal_drift_hz_s": 3.2, "uncal_offset_hz": 54_000.0, "n_pearls": 11, "h_km": 780.0, "inc_deg": 86.4, "descending": False},
     ]
 
     lats_st = np.linspace(-80.0, 80.0, 641)
@@ -8112,6 +8258,8 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
 
     out = {
         "selftest_ok": bool(all_ok),
+        "evaluation_scope": "SYNTHETIC_FORWARD_MODEL_UNIT_TESTS_ONLY",
+        "empirical_rf_hardware": False,
         "gravimetry": {
             "fused_bursts": tr["n_bursts"],
             "recovered_altitude_km": tr["spherical_free_altitude_km"],
@@ -8148,7 +8296,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             "continental_grid_synchrophasor_ok": bool(ok_grid),
             "tabula_rasa_alien_cosmography_ok": bool(ok_cosmo),
         },
-        "zero_geography_coldstart_benchmarks": bench_results,
+        "synthetic_forward_model_unit_tests": bench_results,
     }
     if not all_ok:
         print(json.dumps(out, indent=2))
@@ -8187,7 +8335,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--port", default=None, help="Optional Flipper serial port override")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_st = sub.add_parser("selftest", help="Run hardware-free synthetic verification across all navigation, interferometry, SLAM, sensing, and cosmography engines.")
+    p_st = sub.add_parser("selftest", help="Run closed-loop synthetic forward-model unit tests (solver math only, not empirical RF accuracy).")
     p_st.set_defaults(func=solve_selftest)
 
     p_ds = sub.add_parser("discover", help="Discover, filter, and GDOP-stratify online global KiwiSDR and SpyServer receivers.")
@@ -8220,6 +8368,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sv.add_argument("--no-satellites", action="store_true", help="Record natural ionospheric, meteor, and Galactic observables only")
     p_sv.add_argument("--no-pilot", action="store_true", help="Solve campaign orbital passes in crystal-free drift-projected mode")
     p_sv.add_argument("--natural-only", action="store_true", help="Skip 1,090 MHz secondary radar scan")
+    p_sv.add_argument("--no-spinup", action="store_true", help="Disable exponential 3m->6m->cruise startup burst cadence")
     p_sv.set_defaults(func=run_survey)
 
     p_hv = sub.add_parser("harvest", help="Harvest synchronized multi-station KiwiSDR + SpyServer IQ cohorts with Kaiser-sinc UTC alignment.")

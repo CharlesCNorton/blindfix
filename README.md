@@ -14,7 +14,7 @@ Across uncontrolled public or remote receivers (`kiwi://` WebSocket IQ, `spyserv
 
 ## Setup and Verification
 
-Requires Python 3.10+ and `numpy` (`scipy` optional; `pyserial` optional for `--allow-tx`). Hardware-free verification across all navigation, interferometry, SLAM, planetary sensing, gravimetry, and Tabula Rasa cosmography engines runs via `selftest`.
+Requires Python 3.10+ and `numpy` (`scipy` optional; `pyserial` optional for `--allow-tx`). `selftest` runs closed-loop algebraic unit tests synthesized from the program's own forward equations to check solver wiring; those synthetic numbers do not represent empirical RF hardware accuracy.
 
 ```bash
 pip install -r requirements.txt
@@ -25,7 +25,7 @@ python blindfix.py selftest
 
 | Subcommand | Function |
 |---|---|
-| `selftest` | Run hardware-free synthetic verification across sky navigation, crystal-free Doppler, UTC recovery, passband CRLB inspection, 2D CAF cycle-closure skywave TDOA, HBT interferometry, zero-anchor SLAM, Earth-system sensing, and alien cosmography. |
+| `selftest` | Run closed-loop synthetic forward-model unit tests checking solver algebra (not empirical RF measurements). |
 | `discover` | Query, filter (`--gps-only`, `--genuine-kiwi`, `--bbox`, `--near`), and GDOP-stratify (`--target`) online global KiwiSDR and Airspy SpyServer receivers. |
 | `harvest` | Capture synchronized multi-station KiwiSDR + SpyServer IQ cohorts (`--max-stations 0` or `--stations-file`) with 16-tap Kaiser-sinc UTC alignment and crystal deskewing (`--out-dir`). |
 | `inspect` | Segment multi-station or single-stream passband signals and compute Gabor RMS bandwidth TDOA CRLBs, Spectral Kurtosis, and cyclostationary symbol/sweep rates. |
@@ -33,7 +33,7 @@ python blindfix.py selftest
 | `locate` | Solve whole-Earth cold-start (`--survey-json`), blackout UTC clock offset (`--lat --lon`), spoof/clock audit (`--claimed-lat --claimed-lon`), `--tle` Doppler fix, or zenith `--ephem`. |
 | `origin` | Classify and geolocate an orbital, airborne, sidereal, stationary, or OTH HF skywave emitter from JSON, IQ/WAV, or URI (`--lat --lon`), or invert burst orbits (`--lat`). |
 | `array` | Invert spherical skywave/waveguide/3D wavefronts (`--cohort`, `--delays`, `--all-signals`), HBT parallax, 6-DOF FDOA maneuver (`Δv`) state, or zero-anchor Radio SLAM (`--nodes`). |
-| `survey` | Record a bracketed F2/meteor/Galactic snapshot (`--out`), a segmented L-band LEO Doppler arc (`--leo-only --out`), or an unattended multi-hour campaign (`--out-dir --hours`). |
+| `survey` | Record a bracketed F2/meteor/Galactic snapshot (`--out`), a segmented L-band LEO Doppler arc (`--leo-only --out`), or an unattended multi-hour campaign (`--out-dir --hours`) with `3m -> 6m -> cruise` exponential spin-up and `convergence_history`. |
 | `sense` | Passive sensing across `--mode {bragg,flare,shock,tectonic,sprites,grid}` for ocean currents, solar flares, N-wave shockwaves, crustal F2 anomalies, sprites, and `50 / 60 Hz` AC grids. |
 | `hi` | Run `1,420.4058 MHz` 21 cm neutral-hydrogen spectroscopy (dual-LO folded, `--save-ref`, `--diff`) or oscillator `ppm` calibration (`--calibrate-ppm`, `--flipper-pilot --allow-tx`). |
 | `cosmography` | Reconstruct an unknown planet's spin, radius, mass, gravity, $J_2 / J_3$, interior invariants, obliquity, eccentricity, and host star mass from $(c, \nu_{\mathrm{HI}})$ alone. |
