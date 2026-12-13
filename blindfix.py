@@ -571,15 +571,33 @@ def great_circle_azimuth_deg(lat1_deg, lon1_deg, lat2_deg, lon2_deg):
     return float(az) if np.ndim(az) == 0 else az
 
 
-def skywave_slant_path_km(d_gc_km, h_ion_km: float, n_hops: int = 1):
-    """Cancellation-free spherical multi-hop ionospheric group slant path (km) at virtual height h_ion_km."""
+def skywave_slant_path_km(d_gc_km, h_ion_km, n_hops: int = 1):
+    """Cancellation-free spherical multi-hop ionospheric group slant path (km) supporting scalar or per-path virtual height h_ion_km."""
     d_arr = np.asarray(d_gc_km, dtype=np.float64)
     re = MEAN_EARTH_R_KM
     hops = max(1, int(n_hops))
-    h_v = max(0.0, float(h_ion_km))
+    h_v = np.maximum(0.0, np.asarray(h_ion_km, dtype=np.float64))
     s_half = np.sin(d_arr / (4.0 * hops * re))
     out = 2.0 * hops * np.sqrt(h_v * h_v + 4.0 * re * (re + h_v) * (s_half * s_half))
-    return float(out) if np.ndim(d_gc_km) == 0 else out
+    return float(out) if (np.ndim(d_gc_km) == 0 and np.ndim(h_ion_km) == 0) else out
+
+
+def _midpoint_twilight_state(la_e: float, lo_e: float, st_lats: np.ndarray, st_lons: np.ndarray, t_utc: float) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact spherical 1-hop midpoint solar zenith angles (deg) and smooth day-to-night weight w_night in [0, 1]."""
+    u_e = unit_sphere_vec(float(la_e), float(lo_e))
+    u_st = unit_sphere_vec(st_lats, st_lons)
+    u_mid = u_st + u_e[None, :]
+    nrm = np.linalg.norm(u_mid, axis=1, keepdims=True)
+    u_mid = np.where(nrm > 1e-9, u_mid / np.maximum(nrm, 1e-9), u_st)
+    gm_r, ra_s, sd_s, *_ = j2000_solar_gmst(float(t_utc))
+    gm_f, ra_f, sd_f = float(gm_r), float(ra_s), float(sd_s)
+    cd_f = math.sqrt(max(0.0, 1.0 - sd_f * sd_f))
+    lon_sun = ra_f - gm_f
+    u_sun = np.array([cd_f * math.cos(lon_sun), cd_f * math.sin(lon_sun), sd_f], dtype=np.float64)
+    cos_chi = np.clip(u_mid @ u_sun, -1.0, 1.0)
+    chi_deg = np.degrees(np.arccos(cos_chi))
+    w_night = 1.0 / (1.0 + np.exp(-np.clip((chi_deg - 96.5) / 4.5, -30.0, 30.0)))
+    return chi_deg, w_night
 
 
 def geodesic_distance_km(lat1_deg, lon1_deg, lat2_deg, lon2_deg):
@@ -5552,7 +5570,21 @@ def solve_zero_anchor_slam(args: argparse.Namespace) -> dict:
 
     allow_3d = bool(getattr(args, "allow_3d_emitters", False)) or any(bool(nd.get("allow_3d_emitters", False)) for nd in nodes_raw)
     use_wg = (not allow_3d) and str(getattr(args, "propagation", "auto")).strip().lower() == "waveguide"
-    v_wg_kms = 0.9922 * C_KMS
+    f_wg_hz = float(getattr(args, "freq_khz", None) or 20.0) * 1000.0
+    v_wg_nodes = np.full(n_nodes, 0.9922 * C_KMS, dtype=np.float64)
+    if use_wg and f_wg_hz >= 5000.0:
+        for k_w, nd_w in enumerate(nodes_raw):
+            fc1_vals = []
+            if isinstance(nd_w.get("vlf_tweek"), dict) and "fc1_hz" in nd_w["vlf_tweek"]:
+                fc1_vals.append(float(nd_w["vlf_tweek"]["fc1_hz"]))
+            for ep_w in (nd_w.get("ionosphere_epochs") or []):
+                if isinstance(ep_w.get("vlf_tweek"), dict) and "fc1_hz" in ep_w["vlf_tweek"]:
+                    fc1_vals.append(float(ep_w["vlf_tweek"]["fc1_hz"]))
+            if fc1_vals:
+                fc1_k = float(np.clip(np.median(fc1_vals), 1100.0, 3800.0))
+                v_k = C_KMS * math.sqrt(max(0.95, 1.0 - (fc1_k / f_wg_hz) ** 2))
+                v_wg_nodes[k_w] = float(np.clip(v_k, 0.975 * C_KMS, 0.997 * C_KMS))
+    v_wg_kms = float(np.mean(v_wg_nodes))
 
     seed_nodes_ll = [anchor_ll if (k == anchor_idx and anchor_ll is not None) else sky_seeds[k] for k in range(n_nodes)]
     s_lats0 = np.array([la for la, _ in seed_nodes_ll], dtype=np.float64)
@@ -5628,7 +5660,7 @@ def solve_zero_anchor_slam(args: argparse.Namespace) -> dict:
             base_e = 2 * n_nodes
             e_la = np.array([float(x[base_e + 2 * m]) for m in range(n_events)], dtype=np.float64)
             e_lo = np.array([float(x[base_e + 2 * m + 1]) for m in range(n_events)], dtype=np.float64)
-            return geodesic_distance_km(n_la[:, None], n_lo[:, None], e_la[None, :], e_lo[None, :]) / v_wg_kms
+            return geodesic_distance_km(n_la[:, None], n_lo[:, None], e_la[None, :], e_lo[None, :]) / v_wg_nodes[:, None]
         r_nodes = np.array([wgs84_ecef(float(x[2 * k]), float(x[2 * k + 1])) for k in range(n_nodes)], dtype=np.float64)
         r_evs = _decode_emitters(x)
         return np.linalg.norm(r_nodes[:, None, :] - r_evs[None, :, :], axis=2) / C_MPS
@@ -6073,7 +6105,7 @@ def correlate_cohort(
     for r in iq_recs:
         z_s, fs_s, snr_s = extract_subband_iq(r["iq"], float(r["fs"]), bandpass_hz=bandpass_hz, notch_hz=notch_hz, min_fs_sub=min(fs_base, 2400.0))
         if snr_s >= float(min_snr_db):
-            sub_sts.append({
+            st_entry = {
                 "host": str(r.get("host", f"rx_{len(sub_sts)}")),
                 "lat": float(r["lat"]),
                 "lon": float(r["lon"]),
@@ -6082,7 +6114,11 @@ def correlate_cohort(
                 "snr_db": snr_s,
                 "fs_sub": fs_s,
                 "z_d": z_s,
-            })
+            }
+            for opt_k in ("h_ion_km", "tweek_fc1_hz", "sky_audit_lat", "sky_audit_lon", "sky_audit_tol_km"):
+                if r.get(opt_k) is not None:
+                    st_entry[opt_k] = float(r[opt_k])
+            sub_sts.append(st_entry)
 
     if len(sub_sts) < 3:
         return {
@@ -6219,10 +6255,12 @@ def correlate_cohort(
             best_bundle = (sc_m, mc, raw_p, vet_p, clos_ms, t_pot, drop_s)
 
     _, win_m, raw_win, vet_win, clos_win, t_pot_win, drop_win = best_bundle
+    t0_valid = [float(s["t0"]) for s in sub_sts if float(s.get("t0", 0.0)) > 1.0e8]
     return {
         "mode": "COHORT_BASELINE_CORRELATOR",
         "method_used": win_m,
         "bandpass_hz": (list(bandpass_hz) if bandpass_hz is not None else None),
+        "epoch_utc": (round(float(np.median(t0_valid)), 3) if t0_valid else None),
         "subband_fs_hz": round(fs_sub, 2),
         "stations_passing_snr": len(sub_sts),
         "dropped_rogue_stations": drop_win,
@@ -6230,7 +6268,11 @@ def correlate_cohort(
         "vetted_baselines": len(vet_win),
         "closure_rms_ms": (round(clos_win, 4) if vet_win else None),
         "stations": [
-            {"index": k, "host": s["host"], "lat": s["lat"], "lon": s["lon"], "hw_class": s["hw_class"], "snr_db": round(s["snr_db"], 2), "potential_ms": round(float(t_pot_win[k]) * 1000.0, 4)}
+            {
+                "index": k, "host": s["host"], "lat": s["lat"], "lon": s["lon"], "hw_class": s["hw_class"],
+                "snr_db": round(s["snr_db"], 2), "potential_ms": round(float(t_pot_win[k]) * 1000.0, 4),
+                **({ok: s[ok] for ok in ("h_ion_km", "tweek_fc1_hz", "sky_audit_lat", "sky_audit_lon", "sky_audit_tol_km") if ok in s}),
+            }
             for k, s in enumerate(sub_sts)
         ],
         "baselines": vet_win,
@@ -6266,16 +6308,56 @@ def invert_tdoa_wavefront(
     f_center_hz: float = 14_000_000.0,
     propagation: str = "auto",
 ) -> dict:
-    """Invert cycle-closure-vetted baselines under spherical skywave, waveguide/groundwave, or 3D/plane-wave propagation."""
+    """Invert cycle-closure-vetted baselines with per-station ionospheric tomography, twilight tilt, and spoof-station quarantine."""
     sts = corr_obj.get("stations") or []
-    bls = corr_obj.get("baselines") or []
-    if len(sts) < 3 or len(bls) < 3:
-        raise SystemExit(f"Wavefront inversion requires at least 3 vetted baselines (got {len(bls)})")
+    bls_raw = corr_obj.get("baselines") or []
+    if len(sts) < 3 or len(bls_raw) < 3:
+        raise SystemExit(f"Wavefront inversion requires at least 3 vetted baselines (got {len(bls_raw)})")
+
+    # Stage 0: Pre-inversion blind sky-audit quarantine for stations whose claimed coords conflict with their passive sky fix
+    quarantined_stations: list[dict] = []
+    banned_idx: set[int] = set()
+    for k_s, st_d in enumerate(sts):
+        if st_d.get("sky_audit_lat") is not None and st_d.get("sky_audit_lon") is not None:
+            tol_km = float(st_d.get("sky_audit_tol_km", 650.0))
+            d_aud = float(geodesic_distance_km(float(st_d["lat"]), float(st_d["lon"]), float(st_d["sky_audit_lat"]), float(st_d["sky_audit_lon"])))
+            if d_aud > tol_km:
+                banned_idx.add(k_s)
+                quarantined_stations.append({
+                    "index": k_s,
+                    "host": str(st_d.get("host", f"rx_{k_s}")),
+                    "claimed_lat_lon": [round(float(st_d["lat"]), 4), round(float(st_d["lon"]), 4)],
+                    "sky_audit_discrepancy_km": round(d_aud, 1),
+                    "reason": "BLIND_SKY_AUDIT_MISMATCH",
+                })
+    bls = [b for b in bls_raw if int(b["i"]) not in banned_idx and int(b["j"]) not in banned_idx]
+    if len(bls) < 3:
+        banned_idx.clear()
+        quarantined_stations.clear()
+        bls = list(bls_raw)
 
     st_lats = np.array([float(s["lat"]) for s in sts], dtype=np.float64)
     st_lons = np.array([float(s["lon"]) for s in sts], dtype=np.float64)
     is_clone = np.array([1.0 if s.get("hw_class") == "kiwi_122m" else 0.0 for s in sts], dtype=np.float64)
-    fit_clone_bias = bool(0 < int(np.sum(is_clone)) < len(sts)) and len(bls) >= 6
+    epoch_utc = float(corr_obj["epoch_utc"]) if corr_obj.get("epoch_utc") is not None and float(corr_obj["epoch_utc"]) > 1.0e8 else None
+    if epoch_utc is None:
+        t0_s = [float(s["t0"]) for s in sts if s.get("t0") is not None and float(s["t0"]) > 1.0e8]
+        epoch_utc = float(np.median(t0_s)) if t0_s else None
+
+    # Per-station passive ionospheric heights (h_ion_km) and VLF natural lightning tweek cutoffs (tweek_fc1_hz)
+    obs_h_vals = [float(s["h_ion_km"]) if s.get("h_ion_km") is not None else float("nan") for s in sts]
+    has_obs_h = sum(1 for v in obs_h_vals if math.isfinite(v)) >= 2
+    dh_obs_st = np.zeros(len(sts), dtype=np.float64)
+    if has_obs_h:
+        h_fin_v = [v for v in obs_h_vals if math.isfinite(v)]
+        h_mean_obs = float(np.mean(h_fin_v))
+        for k_s, v in enumerate(obs_h_vals):
+            if math.isfinite(v):
+                dh_obs_st[k_s] = float(np.clip(v - h_mean_obs, -110.0, +110.0))
+
+    obs_tw_fc1 = [float(s["tweek_fc1_hz"]) if s.get("tweek_fc1_hz") is not None else float("nan") for s in sts]
+    has_obs_tw = any(math.isfinite(v) for v in obs_tw_fc1)
+
     prop_m = propagation.strip().lower()
     if prop_m == "auto":
         if 0.0 < f_center_hz <= 90_000.0:
@@ -6285,71 +6367,197 @@ def invert_tdoa_wavefront(
         else:
             prop_m = "space"
 
-    i_idx = np.array([int(b["i"]) for b in bls], dtype=np.int32)
-    j_idx = np.array([int(b["j"]) for b in bls], dtype=np.int32)
-    dt_obs = np.array([float(b["dt_s"]) for b in bls], dtype=np.float64)
-    w_bl = np.array([min(4.5, math.sqrt(max(1.0, float(b["z_sigma"]) / 5.0))) for b in bls], dtype=np.float64)
-    clone_diff = is_clone[j_idx] - is_clone[i_idx]
-
     if prop_m in ("skywave", "groundwave", "waveguide"):
-        v_eff = (0.9922 * C_KMS) if prop_m == "waveguide" else ((0.9985 * C_KMS) if prop_m == "groundwave" else C_KMS)
+        v_eff_base = (0.9922 * C_KMS) if prop_m == "waveguide" else ((0.9985 * C_KMS) if prop_m == "groundwave" else C_KMS)
         h_cands = (0.0,) if prop_m in ("groundwave", "waveguide") else (0.0, 105.0, 230.0, 310.0)
         g_la = np.linspace(-72.0, 75.0, 148)
         g_lo = np.linspace(-180.0, 178.75, 288)
         gla_f, glo_f = np.repeat(g_la, len(g_lo)), np.tile(g_lo, len(g_la))
-        d_mat = geodesic_distance_km(st_lats[:, None], st_lons[:, None], gla_f[None, :], glo_f[None, :])
+        d_mat_all = geodesic_distance_km(st_lats[:, None], st_lons[:, None], gla_f[None, :], glo_f[None, :])
 
-        seeds_top: list[tuple[float, float, float, float]] = []
-        for h_c in h_cands:
-            p_mat = skywave_slant_path_km(d_mat, h_c) if h_c > 0.0 else d_mat
-            pred_dt = (p_mat[j_idx] - p_mat[i_idx]) / v_eff
-            r_g = (pred_dt - dt_obs[:, None]) / 0.00030
-            cost_g = np.sum(w_bl[:, None] * (np.sqrt(1.0 + r_g * r_g) - 1.0), axis=0)
-            ib = int(np.argmin(cost_g))
-            seeds_top.append((float(cost_g[ib]), float(gla_f[ib]), float(glo_f[ib]), h_c))
-        seeds_top.sort(key=lambda x: x[0])
+        def _wg_v_paths(la_e: float, lo_e: float) -> tuple[np.ndarray, bool]:
+            if prop_m != "waveguide" or f_center_hz < 5000.0 or (not has_obs_tw and epoch_utc is None):
+                return np.full(len(sts), v_eff_base, dtype=np.float64), False
+            if epoch_utc is not None:
+                _, w_n = _midpoint_twilight_state(la_e, lo_e, st_lats, st_lons, epoch_utc)
+                h_mid = 70.0 + 20.0 * w_n
+            else:
+                h_mid = np.full(len(sts), 80.0, dtype=np.float64)
+            if has_obs_tw:
+                for k_s, fc_v in enumerate(obs_tw_fc1):
+                    if math.isfinite(fc_v):
+                        h_k_tw = float(np.clip(C_KMS / (2.0 * max(1100.0, fc_v)), 55.0, 105.0))
+                        h_mid[k_s] = 0.5 * (h_mid[k_s] + h_k_tw) if epoch_utc is not None else h_k_tw
+            fc1_mid = C_KMS / (2.0 * np.clip(h_mid, 55.0, 105.0))
+            v_k = C_KMS * np.sqrt(np.maximum(0.95, 1.0 - (fc1_mid / float(f_center_hz)) ** 2))
+            v_k = np.clip(v_k, 0.975 * C_KMS, 0.997 * C_KMS)
+            return v_k, bool(float(np.ptp(v_k)) >= 0.0004 * C_KMS)
 
-        h_hi = 1.0 if prop_m in ("groundwave", "waveguide") else 380.0
-        sig_s = 0.00022
+        def _solve_cohort_pass(bls_cur: list[dict]) -> dict:
+            i_idx = np.array([int(b["i"]) for b in bls_cur], dtype=np.int32)
+            j_idx = np.array([int(b["j"]) for b in bls_cur], dtype=np.int32)
+            dt_obs = np.array([float(b["dt_s"]) for b in bls_cur], dtype=np.float64)
+            w_bl = np.array([min(4.5, math.sqrt(max(1.0, float(b["z_sigma"]) / 5.0))) for b in bls_cur], dtype=np.float64)
+            used_st_c = sorted(set(int(x) for x in i_idx) | set(int(x) for x in j_idx))
+            is_cl_used = is_clone[used_st_c]
+            fit_clone_bias = bool(0 < int(np.sum(is_cl_used)) < len(used_st_c)) and len(bls_cur) >= 6
+            clone_diff = is_clone[j_idx] - is_clone[i_idx]
 
-        def _sw_res(x: np.ndarray) -> np.ndarray:
-            la_x, lo_x = float(x[0]), float(x[1])
-            h_x = 0.0 if prop_m in ("groundwave", "waveguide") else float(x[2])
-            b_cl = float(x[3]) if fit_clone_bias else 0.0
-            d_k = geodesic_distance_km(la_x, lo_x, st_lats, st_lons)
-            p_k = skywave_slant_path_km(d_k, h_x) if h_x > 0.0 else d_k
-            pred = (p_k[j_idx] - p_k[i_idx]) / v_eff + b_cl * clone_diff
-            return w_bl * (pred - dt_obs) / sig_s
+            seeds_top: list[tuple[float, float, float, float]] = []
+            for h_c in h_cands:
+                p_mat = skywave_slant_path_km(d_mat_all, h_c) if h_c > 0.0 else d_mat_all
+                pred_dt = (p_mat[j_idx] - p_mat[i_idx]) / v_eff_base
+                r_g = (pred_dt - dt_obs[:, None]) / 0.00030
+                cost_g = np.sum(w_bl[:, None] * (np.sqrt(1.0 + r_g * r_g) - 1.0), axis=0)
+                ib = int(np.argmin(cost_g))
+                seeds_top.append((float(cost_g[ib]), float(gla_f[ib]), float(glo_f[ib]), h_c))
+            seeds_top.sort(key=lambda x: x[0])
 
-        best_sol = None
-        for _, la_s, lo_s, h_s in seeds_top[:3]:
-            x0 = np.array([la_s, lo_s, (0.0 if h_hi <= 1.0 else max(90.0, h_s)), 0.0] if fit_clone_bias else [la_s, lo_s, (0.0 if h_hi <= 1.0 else max(90.0, h_s))])
-            lo_b = [-82.0, -360.0, 0.0, -0.008] if fit_clone_bias else [-82.0, -360.0, 0.0]
-            hi_b = [82.0, 360.0, h_hi, +0.008] if fit_clone_bias else [82.0, 360.0, h_hi]
-            s_hub = solve_nls(_sw_res, x0, lo_b, hi_b, soft_scale=1.2, max_nfev=180)
-            c_hub = float(np.sum(np.sqrt(1.0 + (s_hub.fun / 1.2) ** 2) - 1.0))
-            if best_sol is None or c_hub < best_sol[0]:
-                best_sol = (c_hub, s_hub)
+            # Enable 3D twilight height tilt when skywave spans a real solar terminator across >=8 baselines
+            use_twilight_tilt = False
+            if prop_m == "skywave" and epoch_utc is not None and len(bls_cur) >= 8 and len(used_st_c) >= 5:
+                _, w_seed = _midpoint_twilight_state(seeds_top[0][1], seeds_top[0][2], st_lats[used_st_c], st_lons[used_st_c], epoch_utc)
+                if float(np.std(w_seed)) >= 0.14:
+                    use_twilight_tilt = True
 
-        _, win_s = best_sol
-        la_f = float(win_s.x[0])
-        lo_f = ((float(win_s.x[1]) + 180.0) % 360.0) - 180.0
-        h_f = 0.0 if prop_m in ("groundwave", "waveguide") else float(win_s.x[2])
-        b_cl_f = float(win_s.x[3]) if fit_clone_bias else 0.0
+            h_hi = 1.0 if prop_m in ("groundwave", "waveguide") else 380.0
+            sig_s = 0.00022
 
-        d_fin = geodesic_distance_km(la_f, lo_f, st_lats, st_lons)
-        p_fin = skywave_slant_path_km(d_fin, h_f) if h_f > 0.0 else d_fin
-        raw_err_s = ((p_fin[j_idx] - p_fin[i_idx]) / v_eff + b_cl_f * clone_diff) - dt_obs
-        med_abs_ms = float(np.median(np.abs(raw_err_s))) * 1000.0
-        inl_m = np.abs(raw_err_s) <= max(0.00060, 2.5 * float(np.median(np.abs(raw_err_s))))
+            def _pred_dt_vec(la_x: float, lo_x: float, h_x: float, dh_tilt: float, b_cl: float) -> tuple[np.ndarray, bool]:
+                d_k = geodesic_distance_km(la_x, lo_x, st_lats, st_lons)
+                if prop_m == "waveguide":
+                    v_k, inh_wg = _wg_v_paths(la_x, lo_x)
+                    t_k = d_k / v_k
+                    return (t_k[j_idx] - t_k[i_idx]) + b_cl * clone_diff, inh_wg
+                if prop_m == "groundwave" or h_x <= 0.0:
+                    return (d_k[j_idx] - d_k[i_idx]) / v_eff_base + b_cl * clone_diff, False
+                h_vec = np.full(len(sts), h_x, dtype=np.float64) + dh_obs_st
+                inh_sw = bool(has_obs_h)
+                if use_twilight_tilt and epoch_utc is not None:
+                    _, w_n = _midpoint_twilight_state(la_x, lo_x, st_lats, st_lons, epoch_utc)
+                    h_vec = h_vec + dh_tilt * w_n
+                    inh_sw = True
+                h_vec = np.clip(h_vec, 0.0, 420.0)
+                p_k = skywave_slant_path_km(d_k, h_vec)
+                return (p_k[j_idx] - p_k[i_idx]) / v_eff_base + b_cl * clone_diff, inh_sw
+
+            def _sw_res(x: np.ndarray) -> np.ndarray:
+                la_x, lo_x = float(x[0]), float(x[1])
+                h_x = 0.0 if prop_m in ("groundwave", "waveguide") else float(x[2])
+                idx_p = 3
+                dh_t = float(x[idx_p]) if use_twilight_tilt else 0.0
+                if use_twilight_tilt:
+                    idx_p += 1
+                b_cl = float(x[idx_p]) if fit_clone_bias else 0.0
+                pred, _ = _pred_dt_vec(la_x, lo_x, h_x, dh_t, b_cl)
+                res_v = w_bl * (pred - dt_obs) / sig_s
+                if use_twilight_tilt:
+                    # Light physical regularization toward modest +40 km night rise to prevent collinear blowup
+                    return np.append(res_v, (dh_t - 40.0) / 140.0)
+                return res_v
+
+            best_sol = None
+            for _, la_s, lo_s, h_s in seeds_top[:3]:
+                x0_l = [la_s, lo_s, (0.0 if h_hi <= 1.0 else max(90.0, h_s))]
+                lo_l = [-82.0, -360.0, 0.0]
+                hi_l = [82.0, 360.0, h_hi]
+                if use_twilight_tilt:
+                    x0_l.append(45.0)
+                    lo_l.append(-25.0)
+                    hi_l.append(115.0)
+                if fit_clone_bias:
+                    x0_l.append(0.0)
+                    lo_l.append(-0.008)
+                    hi_l.append(0.008)
+                s_hub = solve_nls(_sw_res, np.array(x0_l, dtype=np.float64), lo_l, hi_l, soft_scale=1.2, max_nfev=200)
+                c_hub = float(np.sum(np.sqrt(1.0 + (s_hub.fun[: len(bls_cur)] / 1.2) ** 2) - 1.0))
+                if best_sol is None or c_hub < best_sol[0]:
+                    best_sol = (c_hub, s_hub)
+
+            _, win_s = best_sol
+            la_f = float(win_s.x[0])
+            lo_f = ((float(win_s.x[1]) + 180.0) % 360.0) - 180.0
+            h_f = 0.0 if prop_m in ("groundwave", "waveguide") else float(win_s.x[2])
+            idx_p = 3
+            dh_tilt_f = float(win_s.x[idx_p]) if use_twilight_tilt else 0.0
+            if use_twilight_tilt:
+                idx_p += 1
+            b_cl_f = float(win_s.x[idx_p]) if fit_clone_bias else 0.0
+
+            pred_f, inh_act = _pred_dt_vec(la_f, lo_f, h_f, dh_tilt_f, b_cl_f)
+            raw_err_s = pred_f - dt_obs
+            med_abs_ms = float(np.median(np.abs(raw_err_s))) * 1000.0
+            inl_m = np.abs(raw_err_s) <= max(0.00060, 2.5 * float(np.median(np.abs(raw_err_s))))
+            return {
+                "win_s": win_s, "la_f": la_f, "lo_f": lo_f, "h_f": h_f, "dh_tilt_f": dh_tilt_f,
+                "b_cl_f": b_cl_f, "fit_clone_bias": fit_clone_bias, "raw_err_s": raw_err_s,
+                "med_abs_ms": med_abs_ms, "inl_m": inl_m, "i_idx": i_idx, "j_idx": j_idx,
+                "used_st": used_st_c, "bls": bls_cur, "inh_act": inh_act, "use_twilight_tilt": use_twilight_tilt,
+            }
+
+        fit_res = _solve_cohort_pass(bls)
+
+        # Stage 2: Automatic leave-one-out geometric spoof/clock-outlier station quarantine (up to 2 passes on >=5 stations)
+        for _ in range(2):
+            used_c = fit_res["used_st"]
+            if len(used_c) < 5:
+                break
+            ii_c, jj_c, err_ms_c = fit_res["i_idx"], fit_res["j_idx"], np.abs(fit_res["raw_err_s"]) * 1000.0
+            st_meds: list[tuple[float, int, int]] = []
+            for k_u in used_c:
+                inc_m = (ii_c == k_u) | (jj_c == k_u)
+                deg_k = int(np.sum(inc_m))
+                if deg_k >= 2:
+                    st_meds.append((float(np.median(err_ms_c[inc_m])), k_u, deg_k))
+            if len(st_meds) < 5:
+                break
+            st_meds.sort(reverse=True)
+            cur_med = float(fit_res["med_abs_ms"])
+            cur_rms = float(np.sqrt(np.mean(err_ms_c ** 2)))
+            if st_meds[0][0] <= 0.35 and cur_med <= 0.14 and cur_rms <= 0.25:
+                break
+            best_drop = None
+            for w_k, k_cand, _ in st_meds[: min(6, len(st_meds))]:
+                bls_cand = [b for b in fit_res["bls"] if int(b["i"]) != k_cand and int(b["j"]) != k_cand]
+                st_cand = sorted(set(int(b["i"]) for b in bls_cand) | set(int(b["j"]) for b in bls_cand))
+                if len(st_cand) < 4 or len(bls_cand) < 4:
+                    continue
+                cand_fit = _solve_cohort_pass(bls_cand)
+                cand_rms = float(np.sqrt(np.mean((np.abs(cand_fit["raw_err_s"]) * 1000.0) ** 2)))
+                oth_med = float(np.median([x[0] for x in st_meds if x[1] != k_cand]))
+                is_dense_out = (w_k > max(0.45, 3.5 * oth_med)) and (cand_fit["med_abs_ms"] <= 0.65 * cur_med)
+                is_loo_collapse = (
+                    (cur_rms > 0.28 or cur_med > 0.16)
+                    and ((cand_fit["med_abs_ms"] <= 0.55 * cur_med) or (cand_rms <= 0.52 * cur_rms))
+                    and (w_k >= max(0.32, 2.5 * cand_fit["med_abs_ms"]))
+                )
+                if is_dense_out or is_loo_collapse:
+                    if best_drop is None or cand_rms < best_drop[0]:
+                        best_drop = (cand_rms, w_k, k_cand, cand_fit)
+            if best_drop is not None:
+                _, worst_ms, k_bad, cand_fit = best_drop
+                quarantined_stations.append({
+                    "index": k_bad,
+                    "host": str(sts[k_bad].get("host", f"rx_{k_bad}")),
+                    "claimed_lat_lon": [round(float(st_lats[k_bad]), 4), round(float(st_lons[k_bad]), 4)],
+                    "incident_median_err_ms": round(worst_ms, 3),
+                    "reason": "GEOMETRIC_TDOA_OUTLIER_SPOOF_OR_CLOCK",
+                })
+                fit_res = cand_fit
+            else:
+                break
+
+        win_s, la_f, lo_f, h_f, dh_tilt_f, b_cl_f = fit_res["win_s"], fit_res["la_f"], fit_res["lo_f"], fit_res["h_f"], fit_res["dh_tilt_f"], fit_res["b_cl_f"]
+        inl_m, med_abs_ms, used_st, bls = fit_res["inl_m"], fit_res["med_abs_ms"], fit_res["used_st"], fit_res["bls"]
 
         # Fisher covariance 1-sigma uncertainty ellipse in local (East, North) km
-        j_ll = win_s.jac[:, :2].copy()
+        j_ll = win_s.jac[: len(bls), :2].copy()
+        fun_bl = win_s.fun[: len(bls)]
         if np.any(inl_m) and int(np.sum(inl_m)) >= 3:
             j_ll = j_ll[inl_m]
-            s2_emp = max(0.25, float(np.mean((win_s.fun[inl_m]) ** 2)))
+            s2_emp = max(0.25, float(np.mean((fun_bl[inl_m]) ** 2)))
         else:
-            s2_emp = max(0.25, float(np.mean(win_s.fun ** 2)))
+            s2_emp = max(0.25, float(np.mean(fun_bl ** 2)))
         cov_deg = s2_emp * np.linalg.pinv(j_ll.T @ j_ll, rcond=1e-9)
         scale_lat_km = 111.132
         scale_lon_km = max(10.0, 111.320 * abs(math.cos(math.radians(la_f))))
@@ -6360,13 +6568,12 @@ def invert_tdoa_wavefront(
         min_km = min(2500.0, math.sqrt(max(0.01, float(eig_v[0]))))
         az_ell = (math.degrees(math.atan2(float(eig_vec[1, 1]), float(eig_vec[0, 1]))) + 360.0) % 180.0
 
-        used_st = sorted(set(int(x) for x in i_idx) | set(int(x) for x in j_idx))
         azs_rx = sorted(float(great_circle_azimuth_deg(la_f, lo_f, st_lats[k], st_lons[k])) for k in used_st)
         gaps = [azs_rx[k + 1] - azs_rx[k] for k in range(len(azs_rx) - 1)] + ([360.0 - azs_rx[-1] + azs_rx[0]] if azs_rx else [360.0])
         az_span_deg = 360.0 - max(gaps)
 
         reg_name = "VLF_WAVEGUIDE_EMITTER" if prop_m == "waveguide" else ("SKYWAVE_TERRESTRIAL_EMITTER" if h_f >= 45.0 else "SURFACE_TERRESTRIAL_EMITTER")
-        return {
+        out_inv: dict = {
             "mode": "COHERENT_WAVEFRONT_GEOLOCATOR",
             "propagation_model": prop_m,
             "wavefront_regime": reg_name,
@@ -6379,15 +6586,27 @@ def invert_tdoa_wavefront(
             "origin_lat_deg": round(la_f, 4),
             "origin_lon_deg": round(lo_f, 4),
             "ionosphere_virtual_height_km": round(h_f, 1),
-            "clone_delay_bias_ms": (round(b_cl_f * 1000.0, 3) if fit_clone_bias else 0.0),
+            "inhomogeneous_ionosphere_active": bool(fit_res["inh_act"]),
+            "ionosphere_night_tilt_km": (round(dh_tilt_f, 1) if fit_res["use_twilight_tilt"] else 0.0),
+            "clone_delay_bias_ms": (round(b_cl_f * 1000.0, 3) if fit_res["fit_clone_bias"] else 0.0),
             "median_abs_residual_ms": round(med_abs_ms, 3),
             "azimuth_span_deg": round(az_span_deg, 1),
+            "quarantined_stations": quarantined_stations,
             "uncertainty_ellipse_1sigma_km": {
                 "semi_major_km": round(maj_km, 1),
                 "semi_minor_km": round(min_km, 1),
                 "azimuth_deg": round(az_ell, 1),
             },
         }
+        if prop_m == "waveguide":
+            v_fin, _ = _wg_v_paths(la_f, lo_f)
+            v_u = v_fin[used_st] / C_KMS
+            out_inv["waveguide_v_eff_range_c"] = [round(float(np.min(v_u)), 5), round(float(np.max(v_u)), 5)]
+        return out_inv
+
+    i_idx = np.array([int(b["i"]) for b in bls], dtype=np.int32)
+    j_idx = np.array([int(b["j"]) for b in bls], dtype=np.int32)
+    dt_obs = np.array([float(b["dt_s"]) for b in bls], dtype=np.float64)
 
     # 3D line-of-sight / space / plane-wave ECEF solver
     r_st = np.array([wgs84_ecef(float(la), float(lo)) for la, lo in zip(st_lats, st_lons)], dtype=np.float64)
@@ -8367,10 +8586,40 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             and abs(float(geo_sw.get("clone_delay_bias_ms", 0.0)) - 4.2) <= 0.6
         )
 
+        # Synthetic 3D twilight ionospheric tilt (+80 km day->night) + 350 km spoofed-station quarantine unit check
+        t_twi_ut = 1_704_322_800.0  # Dusk terminator crossing North America (~23:00 UTC)
+        tx_tw_la, tx_tw_lo = 39.50, -92.00
+        st_tw_true = [(42.5, -71.5), (33.8, -84.4), (44.9, -93.2), (30.3, -97.7), (39.7, -105.0), (47.6, -122.3), (34.1, -118.2)]
+        st_tw_claimed = list(st_tw_true)
+        st_tw_claimed[6] = (34.1, -114.2)  # Station 6 displaced 369 km radially from true antenna!
+        _, w_nt_true = _midpoint_twilight_state(tx_tw_la, tx_tw_lo, np.array([s[0] for s in st_tw_true]), np.array([s[1] for s in st_tw_true]), t_twi_ut)
+        h_tw_true = 215.0 + 80.0 * w_nt_true
+        tau_tw_true = np.array([float(skywave_slant_path_km(geodesic_distance_km(tx_tw_la, tx_tw_lo, rla, rlo), hk)) / C_KMS for (rla, rlo), hk in zip(st_tw_true, h_tw_true)])
+        bls_tw = [
+            {"i": i_t, "j": j_t, "dt_s": float(tau_tw_true[j_t] - tau_tw_true[i_t] + rng.normal(0.0, 1.5e-5)), "z_sigma": 22.0}
+            for i_t in range(len(st_tw_claimed)) for j_t in range(i_t + 1, len(st_tw_claimed))
+        ]
+        res_tomo = invert_tdoa_wavefront(
+            {
+                "epoch_utc": t_twi_ut,
+                "method_used": "caf",
+                "stations": [{"index": k_t, "host": f"tw_{k_t}", "lat": s[0], "lon": s[1], "hw_class": "kiwi_66m"} for k_t, s in enumerate(st_tw_claimed)],
+                "baselines": bls_tw,
+            },
+            f_center_hz=11_175_000.0,
+            propagation="skywave",
+        )
+        ok_tomo_q = bool(
+            res_tomo.get("inhomogeneous_ionosphere_active") is True
+            and len(res_tomo.get("quarantined_stations") or []) == 1
+            and int(res_tomo["quarantined_stations"][0]["index"]) == 6
+            and geodesic_distance_km(float(res_tomo["origin_lat_deg"]), float(res_tomo["origin_lon_deg"]), tx_tw_la, tx_tw_lo) <= 22.0
+        )
+
     all_ok = (
         all_ok and ok_clock and ok_ori_sat and ok_ori_sw and ok_arr_pw and ok_arr_tr and ok_arr_fd
         and ok_sense_oc and ok_sense_sh and ok_sense_fl and ok_audit and ok_tectonic and ok_sprites
-        and ok_grid and ok_cosmo and ok_slam and ok_deskew and ok_inspect and ok_gran_sw
+        and ok_grid and ok_cosmo and ok_slam and ok_deskew and ok_inspect and ok_gran_sw and ok_tomo_q
     )
 
     out = {
@@ -8403,6 +8652,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             "parasitic_crystal_deskew_ok": bool(ok_deskew),
             "passband_inspect_crlb_and_cyclic_ok": bool(ok_inspect),
             "skywave_2dcaf_closure_and_clone_cal_ok": bool(ok_gran_sw),
+            "twilight_tomography_and_spoof_quarantine_ok": bool(ok_tomo_q),
         },
         "sense_and_cosmography_recovery": {
             "bragg_ocean_current_ok": bool(ok_sense_oc),
