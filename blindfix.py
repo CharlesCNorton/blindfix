@@ -3473,8 +3473,9 @@ def solve_coldstart_nav(
     ll_gal_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
     gal_series_cands: list[tuple[str, bool, list[tuple[float, float]]]] = []
 
-    # Group A: Co-timed upper-HF Gaussian cosmic window (26.5..29.0 MHz regressed per-clean-epoch against cleanest >=30.5 MHz HF thermal reference)
+    # Group A: Co-timed upper-HF Gaussian cosmic window (preferring 27.0..29.0 MHz above heavy low-HF F2 refraction, regressed per-clean-epoch against cleanest >=30.5 MHz thermal ref)
     hf_g_eps = [e for e in iono_epochs if any("gauss_floor_db" in b and b.get("pll_locked", True) for b in (e.get("bands") or []))]
+    f_ref_hf_clean: float | None = None
     if len(hf_g_eps) >= 5 and (float(hf_g_eps[-1]["utc"]) - float(hf_g_eps[0]["utc"])) >= 2700.0:
         f_all_hf = sorted({float(b["f_mhz"]) for e in hf_g_eps for b in e.get("bands", []) if b.get("pll_locked", True) and "gauss_floor_db" in b})
         ref_cands_hf: list[tuple[float, float]] = []
@@ -3485,8 +3486,10 @@ def solve_coldstart_nav(
                     ref_cands_hf.append((float(np.mean(g_cnts_r)), fm_r))
         if ref_cands_hf:
             _, f_ref_h = max(ref_cands_hf)
+            f_ref_hf_clean = f_ref_h
+            hf_min_f = 27.0 if any(27.0 <= fm_c <= 29.0 for fm_c in f_all_hf) else 25.0
             for fm_h in f_all_hf:
-                if fm_h <= 29.0 and (f_ref_h - fm_h) >= 2.0:
+                if hf_min_f <= fm_h <= 29.0 and (f_ref_h - fm_h) >= 2.0:
                     g_all_pairs: list[tuple[float, float, float, bool]] = []
                     for e in hf_g_eps:
                         b_map = {float(b["f_mhz"]): b for b in e.get("bands", []) if b.get("pll_locked", True) and "gauss_floor_db" in b}
@@ -3509,36 +3512,51 @@ def solve_coldstart_nav(
                             yd_h = yf_p[inl_p] - np.polyval(coef_p, yr_p[inl_p])
                             gal_series_cands.append((f"hf_gauss_{fm_h}M", True, list(zip(ts_p[inl_p].tolist(), yd_h.tolist()))))
 
-    # Group B: VHF/UHF Dicke continuum ladder (per-epoch >=50% Gaussian purity on both target and 446.5 MHz reference)
+    # Group B: VHF/UHF Dicke continuum ladder (per-epoch >=50% Gaussian purity, >=25% epoch occupancy, and multi-band zero-Galactic thermal regression)
     raw_gd_eps = [e for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict) and "fl_446_db" in e["galactic_dicke"]]
     used_raw_gd = False
-    has_clean_hf_gal = any(nm.startswith("hf_gauss_") for nm, _, _ in gal_series_cands)
     if len(raw_gd_eps) >= 5 and (float(raw_gd_eps[-1]["utc"]) - float(raw_gd_eps[0]["utc"])) >= 2700.0:
         has_bin_tags = any("fl_49_db_gauss_bins" in e["galactic_dicke"] or "fl_74_db_gauss_bins" in e["galactic_dicke"] for e in raw_gd_eps)
         if has_bin_tags:
             used_raw_gd = True
+            min_occ_gd = max(5, int(round(0.25 * len(raw_gd_eps))))
             for fl_k, lv_k in (("fl_49_db", True), ("fl_74_db", True), ("fl_151_db", False), ("fl_408_db", False)):
-                gd_pairs: list[tuple[float, float, float]] = []
+                gd_rows_b: list[tuple[float, float, list[float]]] = []
                 for e in raw_gd_eps:
                     gd_e = e["galactic_dicke"]
-                    if fl_k in gd_e and int(gd_e.get(f"{fl_k}_gauss_bins", 700)) >= 400 and int(gd_e.get("fl_446_db_gauss_bins", 700)) >= 400:
-                        gd_pairs.append((float(e["utc"]), float(gd_e[fl_k]), float(gd_e["fl_446_db"])))
-                if len(gd_pairs) >= 5 and (gd_pairs[-1][0] - gd_pairs[0][0]) >= 2700.0:
-                    ts_gr = np.array([p[0] for p in gd_pairs], dtype=np.float64)
-                    yk_r = np.array([p[1] for p in gd_pairs], dtype=np.float64)
-                    y446_r = np.array([p[2] for p in gd_pairs], dtype=np.float64)
-                    med_446 = float(np.median(y446_r))
-                    mad_446 = float(np.median(np.abs(y446_r - med_446))) * 1.4826 + 1e-6
-                    inl_gr = np.abs(y446_r - med_446) <= 3.2 * mad_446
-                    if int(np.sum(inl_gr)) >= 5 and float(np.std(y446_r[inl_gr])) > 1e-6:
-                        coef_gr = np.polyfit(y446_r[inl_gr], yk_r[inl_gr], 1)
-                        yd_r = yk_r[inl_gr] - np.polyval(coef_gr, y446_r[inl_gr])
-                        # Above 140 MHz an omni antenna sees <60 K Galactic swing (<0.22 dB); at 49/74 MHz >0.42 dB std with clean HF present indicates post-L-band thermal drift
-                        if (not lv_k) and float(np.std(yd_r)) > 0.25:
-                            continue
-                        if lv_k and has_clean_hf_gal and float(np.std(yd_r)) > 0.42:
-                            continue
-                        gal_series_cands.append((fl_k, lv_k, list(zip(ts_gr[inl_gr].tolist(), yd_r.tolist()))))
+                    if fl_k not in gd_e or int(gd_e.get(f"{fl_k}_gauss_bins", 700)) < 420 or int(gd_e.get("fl_446_db_gauss_bins", 700)) < 420:
+                        continue
+                    r_vec = [float(gd_e["fl_446_db"])]
+                    if lv_k:
+                        if "fl_408_db" in gd_e and int(gd_e.get("fl_408_db_gauss_bins", 0)) >= 420:
+                            r_vec.append(float(gd_e["fl_408_db"]))
+                        if f_ref_hf_clean is not None:
+                            b_ref_m = next((b for b in (e.get("bands") or []) if b.get("pll_locked", True) and float(b["f_mhz"]) == f_ref_hf_clean and "gauss_floor_db" in b), None)
+                            if b_ref_m is not None and int(b_ref_m.get("gauss_bins", 0)) >= 420:
+                                r_vec.append(float(b_ref_m["gauss_floor_db"]))
+                    gd_rows_b.append((float(e["utc"]), float(gd_e[fl_k]), r_vec))
+                if gd_rows_b:
+                    # Keep the richest thermal reference vector present across at least min_occ_gd epochs
+                    max_dim = max(len(r[2]) for r in gd_rows_b)
+                    rich_rows = [r for r in gd_rows_b if len(r[2]) == max_dim]
+                    use_gd = rich_rows if len(rich_rows) >= min_occ_gd else [(r[0], r[1], r[2][:1]) for r in gd_rows_b]
+                    if len(use_gd) >= min_occ_gd and (use_gd[-1][0] - use_gd[0][0]) >= 2700.0:
+                        ts_gr = np.array([r[0] for r in use_gd], dtype=np.float64)
+                        yk_r = np.array([r[1] for r in use_gd], dtype=np.float64)
+                        r_mat = np.array([r[2] for r in use_gd], dtype=np.float64)
+                        inl_gr = np.ones(len(use_gd), dtype=bool)
+                        for j_r in range(r_mat.shape[1]):
+                            med_j = float(np.median(r_mat[:, j_r]))
+                            mad_j = float(np.median(np.abs(r_mat[:, j_r] - med_j))) * 1.4826 + 1e-6
+                            inl_gr &= (np.abs(r_mat[:, j_r] - med_j) <= 3.2 * mad_j)
+                        if int(np.sum(inl_gr)) >= min_occ_gd and float(np.std(r_mat[inl_gr, 0])) > 1e-6:
+                            x_gr = np.column_stack([np.ones(int(np.sum(inl_gr)), dtype=np.float64), r_mat[inl_gr]])
+                            coef_gr, *_ = np.linalg.lstsq(x_gr, yk_r[inl_gr], rcond=None)
+                            yd_r = yk_r[inl_gr] - x_gr @ coef_gr
+                            # Above 140 MHz an omni antenna sees <60 K Galactic swing (<0.22 dB); larger std is thermal/RFI drift
+                            if (not lv_k) and float(np.std(yd_r)) > 0.25:
+                                continue
+                            gal_series_cands.append((fl_k, lv_k, list(zip(ts_gr[inl_gr].tolist(), yd_r.tolist()))))
     if not used_raw_gd:
         for key_g, low_vhf in _coherent_galactic_channels(iono_epochs):
             g_rows = [(float(e["utc"]), float(e["galactic_dicke"][key_g])) for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict) and key_g in e["galactic_dicke"]]
@@ -3580,7 +3598,7 @@ def solve_coldstart_nav(
                     [math.atan2(np.mean([math.sin(x[0]) for x in sid_buckets[k]]), np.mean([math.cos(x[0]) for x in sid_buckets[k]])) % (2.0 * math.pi) for k in sorted(sid_buckets)],
                     dtype=np.float64,
                 )
-                y_gal = np.array([np.mean([x[1] for x in sid_buckets[k]]) for k in sorted(sid_buckets)], dtype=np.float64)
+                y_gal = np.array([float(np.median([x[1] for x in sid_buckets[k]])) for k in sorted(sid_buckets)], dtype=np.float64)
             if enough_sid and float(np.max(y_gal) - np.min(y_gal)) >= (0.14 if low_vhf else 0.10):
                 f_idx = ((gmst_sl[:, None] + lons_rad[None, :]) % (2.0 * math.pi)) * (72.0 / (2.0 * math.pi))
                 i0_g = np.floor(f_idx).astype(np.int32) % 72
@@ -3608,8 +3626,8 @@ def solve_coldstart_nav(
                 ]
                 max_dg = max(degs_g)
                 kept_g = [ev for ev, dg in zip(eval_surfaces, degs_g) if (dg == max_dg if max_dg >= 1 else True)]
-                if max_dg == 1 and len(kept_g) > 2 and any(ev[0].startswith("hf_gauss_") for ev in kept_g):
-                    kept_g = [ev for ev in kept_g if ev[0].startswith("hf_gauss_")]
+                if max_dg == 1 and len(kept_g) > 2 and any(ev[0].startswith("hf_gauss_") or ev[0] == "fl_49_db" for ev in kept_g):
+                    kept_g = [ev for ev in kept_g if ev[0].startswith("hf_gauss_") or ev[0] == "fl_49_db"]
             else:
                 kept_g = eval_surfaces
             w_gal = (1.0 / math.sqrt(len(kept_g))) if len(valid_passes) < 2 else (0.5 / math.sqrt(len(kept_g)))
