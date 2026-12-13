@@ -3551,15 +3551,15 @@ def solve_coldstart_nav(
         max_gal_span_s = max((rows[-1][0] - rows[0][0]) for _, _, rows in gal_series_cands)
         for nm_g, low_vhf, g_ch_rows in gal_series_cands:
             span_ch_s = g_ch_rows[-1][0] - g_ch_rows[0][0]
-            # Over multi-day archives (>=3.5 days), decouple 24.000h/12.000h solar room-thermal harmonics from 23h56m04s sidereal phase
-            if span_ch_s >= 302_400.0 and len(g_ch_rows) >= 120:
+            # Over multi-week archives (>=15 days, 2*dphi >= 0.52 rad), decouple 24.000h/12.000h solar room-thermal harmonics from 23h56m04s sidereal phase
+            if span_ch_s >= 1_296_000.0 and len(g_ch_rows) >= 240:
                 t_raw_g = np.array([tu_g for tu_g, _ in g_ch_rows], dtype=np.float64)
                 y_raw_g = np.array([df_g for _, df_g in g_ch_rows], dtype=np.float64)
                 y_c_g = y_raw_g - float(np.mean(y_raw_g))
                 ph_sun = (2.0 * math.pi / 86400.0) * (t_raw_g - float(t_raw_g[0]))
                 dphi_sid = (2.0 * math.pi / (365.2422 * 86400.0)) * span_ch_s
-                lam_sun1 = float(len(t_raw_g)) * max(0.35, 0.20 / max(0.01, dphi_sid * dphi_sid))
-                lam_sun2 = float(len(t_raw_g)) * 0.15
+                lam_sun1 = float(len(t_raw_g)) * max(0.35, 0.25 / max(0.01, dphi_sid * dphi_sid))
+                lam_sun2 = float(len(t_raw_g)) * max(0.25, 0.20 / max(0.01, 4.0 * dphi_sid * dphi_sid))
                 b_sun = np.column_stack([np.cos(ph_sun), np.sin(ph_sun), np.cos(2.0 * ph_sun), np.sin(2.0 * ph_sun)])
                 b_sun -= np.mean(b_sun, axis=0, keepdims=True)
                 reg_sun = np.diag([lam_sun1, lam_sun1, lam_sun2, lam_sun2])
@@ -8404,6 +8404,147 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Provenance Classification, Human-Signal Alerts & Toolbox Registry
+# ---------------------------------------------------------------------------
+
+_HUMAN_LAYERS = {
+    "leo_coplanar_doppler": "artificial LEO satellite downlinks",
+    "earth_j3_gravimetry": "artificial LEO orbital tracks",
+    "sso_ltan_doppler": "sun-synchronous satellite beacons",
+    "chapman_muf_cutoff": "terrestrial HF broadcast/utility skywave",
+    "hf_skywave_terminator_doppler": "terrestrial HF skywave carriers",
+    "vhf_meteor_apex_rate": "terrestrial FM/VHF transmitters (meteor-scattered)",
+    "vhf_meteor_diffusion_decay": "terrestrial FM transmitters (meteor-scattered)",
+    "lband_1090m_diurnal": "1,090 MHz aviation transponders",
+}
+
+_TOOLBOX_REGISTRY = {
+    "CORE_BLIND_SKY": {
+        "description": "Almanac-free, map-free single-receiver blind positioning, sky radiometry, 21 cm HI, and cosmography.",
+        "commands": ["survey", "locate", "hi", "origin", "cosmography"],
+    },
+    "ZERO_ANCHOR_SLAM": {
+        "description": "Sky-bootstrapped Radio SLAM solving anonymous, clock-scrambled receivers and emitters jointly.",
+        "commands": ["array --nodes"],
+    },
+    "CONVENTIONAL_TDOA_TOOLBOX": {
+        "description": "Known-station multi-signal discovery, harvesting, passband inspection, cycle-closure correlation, and TDOA/FDOA triangulation.",
+        "commands": ["discover", "harvest", "inspect", "correlate", "array"],
+    },
+    "EARTH_SYSTEM_SENSE_TOOLBOX": {
+        "description": "Passive environmental and infrastructure sensing (Bragg ocean, flares, N-waves, tectonic F2, sprites, AC grid).",
+        "commands": ["sense"],
+    },
+    "SYNTHETIC_VERIFICATION": {
+        "description": "Closed-loop algebraic unit tests on forward equations (not empirical RF measurements).",
+        "commands": ["selftest"],
+    },
+}
+
+
+def _build_provenance(cmd: str, args: argparse.Namespace, res: dict) -> dict:
+    """Classify toolbox membership and emit explicit alerts for conventional triangulation or human RF signal dependencies."""
+    human_sources: list[str] = []
+    alerts: list[str] = []
+    conv_tdoa = False
+
+    if cmd == "selftest":
+        toolbox = "SYNTHETIC_VERIFICATION"
+        alerts.append("SYNTHETIC_ONLY: closed-loop forward-model unit tests; not empirical RF hardware measurements.")
+    elif cmd == "toolbox":
+        toolbox = "TOOLBOX_REGISTRY"
+    elif cmd in ("discover", "harvest", "inspect", "correlate"):
+        toolbox = "CONVENTIONAL_TDOA_TOOLBOX"
+        conv_tdoa = True
+        human_sources.append("public WebSDR directory metadata and multi-station RF emissions")
+        alerts.append(f"CONVENTIONAL_TDOA_TOOLBOX: '{cmd}' belongs to the standard multi-receiver triangulation workbench, not single-receiver blind navigation.")
+        alerts.append("HUMAN_SIGNALS: relies on public networked receiver directories and/or manmade terrestrial/orbital RF transmissions.")
+    elif cmd == "array":
+        if getattr(args, "nodes", None):
+            toolbox = "ZERO_ANCHOR_SLAM"
+            if not getattr(args, "natural_only", False):
+                human_sources.append("opportunistic shared RF emitters/skywave seeds")
+                alerts.append("HUMAN_SIGNALS: zero-anchor SLAM ran without --natural-only (may ingest opportunistic human RF emissions).")
+        else:
+            toolbox = "CONVENTIONAL_TDOA_TOOLBOX"
+            conv_tdoa = True
+            human_sources.append("known-station TDOA/FDOA baselines and correlated RF emitters")
+            alerts.append("CONVENTIONAL_TDOA_TOOLBOX: known-station multi-signal triangulation active (trusted peer coordinates, not single-receiver blindfix).")
+            alerts.append("HUMAN_SIGNALS: cross-correlates external RF transmissions across networked receivers unless gated strictly to natural sferics.")
+    elif cmd == "sense":
+        toolbox = "EARTH_SYSTEM_SENSE_TOOLBOX"
+        m_s = str(getattr(args, "mode", "auto")).lower()
+        human_sources.append(f"sense:{m_s} (human infrastructure/broadcast carrier illumination or AC power grid)")
+        alerts.append(f"HUMAN_SIGNALS: 'sense --mode {m_s}' relies on anthropogenic RF illumination or AC mains harmonics.")
+    elif cmd == "locate":
+        toolbox = "CORE_BLIND_SKY"
+        if getattr(args, "ephem", False):
+            pass
+        elif getattr(args, "tle", None):
+            human_sources.extend(["offline TLE satellite almanac", "artificial LEO satellite downlinks"])
+            alerts.append("HUMAN_SIGNALS: '--tle' benchmark uses an external satellite almanac and artificial spacecraft transmissions.")
+        else:
+            used_layers = list(res.get("stacked_layers") or [])
+            for ly in used_layers:
+                if ly in _HUMAN_LAYERS:
+                    human_sources.append(_HUMAN_LAYERS[ly])
+            if not getattr(args, "natural_only", False) and not human_sources and res.get("mode") != "ZENITH_EPHEMERIS":
+                human_sources.append("non-natural-only solver mode (opportunistic human RF enabled)")
+            if human_sources:
+                alerts.append("HUMAN_SIGNALS: solution includes human RF signals (" + "; ".join(sorted(set(human_sources))) + "). Pass --no-satellites --natural-only for pure natural sky.")
+    elif cmd == "survey":
+        toolbox = "CORE_BLIND_SKY"
+        if getattr(args, "allow_tx", False):
+            human_sources.append("active local Flipper harmonic pilot transmission (--allow-tx)")
+        if not getattr(args, "no_satellites", False):
+            human_sources.append("artificial LEO/SSO satellite downlinks")
+        if not getattr(args, "natural_only", False):
+            human_sources.append("opportunistic HF skywave, FM meteor-scatter, and 1,090 MHz radar channels")
+        if human_sources:
+            alerts.append("HUMAN_SIGNALS: survey captures/uses human RF signals (" + "; ".join(human_sources) + "). Pass --no-satellites --natural-only for pure natural capture.")
+    elif cmd == "origin":
+        toolbox = "CORE_BLIND_SKY"
+        cls = str(res.get("classification", ""))
+        if cls != "SIDEREAL_EXTRASOLAR":
+            human_sources.append(f"classified artificial/terrestrial signal ({cls or 'orbital/terrestrial'})")
+            alerts.append("HUMAN_SIGNALS: 'origin' is analyzing a human-made orbital, airborne, or terrestrial RF emitter.")
+    elif cmd == "hi":
+        toolbox = "CORE_BLIND_SKY"
+        if getattr(args, "flipper_pilot", False):
+            human_sources.append("active Flipper sub-GHz harmonic pilot (--flipper-pilot)")
+            alerts.append("HUMAN_SIGNALS: '--flipper-pilot' relies on a local human-generated RF calibration tone.")
+    elif cmd == "cosmography":
+        toolbox = "CORE_BLIND_SKY"
+        if res.get("orbital_passes_used", 0) or res.get("planet_radius_km") is not None:
+            human_sources.append("artificial spacecraft orbital Doppler passes")
+            alerts.append("HUMAN_SIGNALS: 'cosmography' uses artificial spacecraft Doppler passes alongside natural Galactic/solar/HI channels.")
+    else:
+        toolbox = "CORE_BLIND_SKY"
+
+    return {
+        "toolbox": toolbox,
+        "conventional_triangulation": conv_tdoa,
+        "human_signals_used": bool(human_sources),
+        "human_signal_sources": sorted(set(human_sources)),
+        "alerts": alerts,
+    }
+
+
+def solve_toolbox(_args: argparse.Namespace) -> dict:
+    """List blindfix toolboxes, subcommand boundaries, and human-signal vs. pure-natural tiers."""
+    return {
+        "mode": "BLINDFIX_TOOLBOX_REGISTRY",
+        "pure_natural_commands": [
+            "survey --no-satellites --natural-only",
+            "locate --no-satellites --natural-only",
+            "hi (passive 21 cm HI / --calibrate-ppm)",
+            "array --nodes --natural-only (zero-anchor natural SLAM)",
+        ],
+        "toolboxes": _TOOLBOX_REGISTRY,
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint (with optional generic BLINDFIX_SSH_HOST forwarding)
 # ---------------------------------------------------------------------------
 
@@ -8432,12 +8573,16 @@ def _add_cohort_args(parser: argparse.ArgumentParser, default_sec: float = 8.0) 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Almanac-free, geographic-data-free, zero-bit terrestrial geolocation, interferometry, planetary sensing, gravimetry, and 21 cm spectroscopy.")
     ap.add_argument("--port", default=None, help="Optional Flipper serial port override")
+    ap.add_argument("--quiet-alerts", action="store_true", help="Suppress stderr provenance/human-signal alerts (JSON provenance block is still included)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_st = sub.add_parser("selftest", help="Run closed-loop synthetic forward-model unit tests (solver math only, not empirical RF accuracy).")
+    p_tb = sub.add_parser("toolbox", help="[META] List categorized toolboxes and pure-natural vs. human-signal command tiers.")
+    p_tb.set_defaults(func=solve_toolbox)
+
+    p_st = sub.add_parser("selftest", help="[SYNTHETIC] Run closed-loop synthetic forward-model unit tests (solver math only, not empirical RF accuracy).")
     p_st.set_defaults(func=solve_selftest)
 
-    p_ds = sub.add_parser("discover", help="Discover, filter, and GDOP-stratify online global KiwiSDR and SpyServer receivers.")
+    p_ds = sub.add_parser("discover", help="[TDOA-TOOLBOX] Discover, filter, and GDOP-stratify online global KiwiSDR and SpyServer receivers.")
     p_ds.add_argument("--freq-khz", type=float, default=14074.0, help="Target center frequency in kHz")
     p_ds.add_argument("--freq-mhz", type=float, default=None, help="Alternative target center frequency in MHz")
     p_ds.add_argument("--seconds", type=float, default=14.0, help="Nominal URI capture duration in seconds")
@@ -8448,7 +8593,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_discovery_filter_args(p_ds)
     p_ds.set_defaults(func=solve_discover)
 
-    p_sv = sub.add_parser("survey", help="Capture local SDR sky survey (--out), single LEO Doppler arc (--leo-only), or multi-hour campaign (--out-dir --hours).")
+    p_sv = sub.add_parser("survey", help="[CORE] Capture local SDR sky survey (--out), single LEO Doppler arc (--leo-only), or multi-hour campaign (--out-dir --hours).")
     p_sv.add_argument("--out", default=None, help="Output JSON file for single sky snapshot or --leo-only pass")
     p_sv.add_argument("--out-dir", default=None, help="Output directory for an unattended multi-hour / 24-hour campaign")
     p_sv.add_argument("--hours", type=float, default=24.0, help="Campaign duration in hours when --out-dir is set (default: 24.0)")
@@ -8470,7 +8615,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sv.add_argument("--no-spinup", action="store_true", help="Disable exponential 3m->6m->cruise startup burst cadence")
     p_sv.set_defaults(func=run_survey)
 
-    p_hv = sub.add_parser("harvest", help="Harvest synchronized multi-station KiwiSDR + SpyServer IQ cohorts with Kaiser-sinc UTC alignment.")
+    p_hv = sub.add_parser("harvest", help="[TDOA-TOOLBOX] Harvest synchronized multi-station KiwiSDR + SpyServer IQ cohorts with Kaiser-sinc UTC alignment.")
     p_hv.add_argument("--out-dir", required=True, help="Output directory for synchronized .cf32 streams, stations.txt, and manifest.json")
     p_hv.add_argument("--freq-khz", type=float, default=20.0, help="Center frequency in kHz (for LF/HF KiwiSDR + SpyServer)")
     p_hv.add_argument("--freq-mhz", type=float, default=None, help="Alternative center frequency in MHz (overrides --freq-khz when set)")
@@ -8484,7 +8629,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_discovery_filter_args(p_hv)
     p_hv.set_defaults(func=run_harvest)
 
-    p_in = sub.add_parser("inspect", help="Segment passband emissions and compute Gabor TDOA CRLB, Spectral Kurtosis, and cyclostationary rates.")
+    p_in = sub.add_parser("inspect", help="[TDOA-TOOLBOX] Segment passband emissions and compute Gabor TDOA CRLB, Spectral Kurtosis, and cyclostationary rates.")
     p_in.add_argument("input_source", nargs="?", default=None, help="Cohort directory, manifest.json, IQ/WAV file, or live URI")
     _add_cohort_args(p_in, default_sec=10.0)
     p_in.add_argument("--freq-mhz", type=float, default=None, help="Center frequency in MHz (for headerless IQ files)")
@@ -8494,7 +8639,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_in.add_argument("--merge-gap-hz", type=float, default=200.0, help="Sub-band merge gap in Hz for tone combs/FSK pairs (default: 200)")
     p_in.set_defaults(func=solve_inspect)
 
-    p_cr = sub.add_parser("correlate", help="Extract sub-band delays & LO offsets via 2D CAF/SCOT/FM/HBT and vet baselines by 2-core triangle closure.")
+    p_cr = sub.add_parser("correlate", help="[TDOA-TOOLBOX] Extract sub-band delays & LO offsets via 2D CAF/SCOT/FM/HBT and vet baselines by 2-core triangle closure.")
     _add_cohort_args(p_cr, default_sec=12.0)
     p_cr.add_argument("--freq-mhz", type=float, default=None)
     p_cr.add_argument("--freq-khz", type=float, default=None)
@@ -8509,7 +8654,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--out", default=None, help="Optional output JSON file of vetted baselines for 'array --delays'")
     p_cr.set_defaults(func=solve_correlate)
 
-    p_lc = sub.add_parser("locate", help="Solve whole-Earth cold-start, blackout UTC clock (--lat --lon), spoof audit (--claimed-lat --claimed-lon), --tle fix, or --ephem.")
+    p_lc = sub.add_parser("locate", help="[CORE] Solve whole-Earth cold-start, blackout UTC clock (--lat --lon), spoof audit (--claimed-lat --claimed-lon), --tle fix, or --ephem.")
     p_lc.add_argument("--survey-json", default=None, help="Sky survey JSON file")
     p_lc.add_argument("--passes", nargs="*", default=[], help="Optional LEO Doppler pass JSON files (or 2 pass files for --tle)")
     p_lc.add_argument("--lat", type=float, default=None, help="Known station latitude (for blackout UTC clock recovery or --ephem)")
@@ -8526,7 +8671,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lc.add_argument("--natural-only", action="store_true")
     p_lc.set_defaults(func=solve_locate)
 
-    p_or = sub.add_parser("origin", help="Classify and locate an orbital, airborne, sidereal, stationary, or OTH skywave emitter, or invert burst orbits.")
+    p_or = sub.add_parser("origin", help="[CORE] Classify and locate an orbital, airborne, sidereal, stationary, or OTH skywave emitter, or invert burst orbits.")
     p_or.add_argument("input_file", help="Capture JSON file, raw IQ/WAV file, or live kiwi:///spyserver:// URI")
     p_or.add_argument("--lat", type=float, required=True, help="Observer latitude in degrees")
     p_or.add_argument("--lon", type=float, default=None, help="Observer longitude in degrees (omit to run burst orbital gravimetry only)")
@@ -8535,7 +8680,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_or.add_argument("--no-pilot", action="store_true")
     p_or.set_defaults(func=solve_origin)
 
-    p_ar = sub.add_parser("array", help="Invert multi-station skywave/waveguide/3D wavefronts, HBT parallax, 6-DOF FDOA, or Radio SLAM (--nodes).")
+    p_ar = sub.add_parser("array", help="[TDOA-TOOLBOX / SLAM] Invert multi-station skywave/waveguide/3D wavefronts, HBT parallax, 6-DOF FDOA, or zero-anchor Radio SLAM (--nodes).")
     _add_cohort_args(p_ar, default_sec=12.0)
     p_ar.add_argument("--delays", default=None, help="Pre-vetted baseline JSON produced by 'correlate --out'")
     p_ar.add_argument("--bandpass-hz", nargs=2, type=float, metavar=("LO_HZ", "HI_HZ"), default=None, help="Baseband sub-band filter [lo_hz, hi_hz]")
@@ -8558,7 +8703,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ar.add_argument("--natural-only", action="store_true")
     p_ar.set_defaults(func=solve_array)
 
-    p_sn = sub.add_parser("sense", help="Passive Earth-system & grid sensing: bragg ocean, flare SWF, shock N-waves, tectonic F2, sprites, or 50/60 Hz grid.")
+    p_sn = sub.add_parser("sense", help="[SENSE-TOOLBOX] Passive Earth-system & grid sensing: bragg ocean, flare SWF, shock N-waves, tectonic F2, sprites, or 50/60 Hz grid.")
     p_sn.add_argument("--mode", default="auto", choices=["auto", "bragg", "flare", "shock", "tectonic", "sprites", "grid"])
     p_sn.add_argument("--iq-file", default=None, help="Coastal HF IQ/WAV file or URI for Bragg ocean scatter")
     p_sn.add_argument("--paths", nargs="*", default=None, help="3+ 'tx_lat,tx_lon,rx_lat,rx_lon,path_or_uri' specs for sprites")
@@ -8568,7 +8713,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sn.add_argument("--rate-hz", type=int, default=48_000, help="Default sample rate in Hz for headerless IQ streams")
     p_sn.set_defaults(func=solve_sense)
 
-    p_hi = sub.add_parser("hi", help="Galactic 1,420.4058 MHz 21 cm spectroscopy (folded, --save-ref, --diff) and crystal ppm calibration (--calibrate-ppm, --flipper-pilot).")
+    p_hi = sub.add_parser("hi", help="[CORE] Galactic 1,420.4058 MHz 21 cm spectroscopy (folded, --save-ref, --diff) and crystal ppm calibration (--calibrate-ppm, --flipper-pilot).")
     p_hi.add_argument("--lat", type=float, default=None)
     p_hi.add_argument("--lon", type=float, default=None)
     p_hi.add_argument("--calibrate-ppm", action="store_true", help="Measure receiver ppm offset directly off Galactic 21 cm HI")
@@ -8585,7 +8730,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hi.add_argument("--ppm", type=float, default=None)
     p_hi.set_defaults(func=solve_hi)
 
-    p_co = sub.add_parser("cosmography", help="Tabula Rasa reconstruction of an unknown planet and host star from (c, nu_HI) alone.")
+    p_co = sub.add_parser("cosmography", help="[CORE] Tabula Rasa reconstruction of an unknown planet and host star from (c, nu_HI) alone.")
     p_co.add_argument("archive_json", help="Archive JSON containing galactic_series, solar_series, orbital_passes, and hi_21cm_epochs")
     p_co.set_defaults(func=solve_cosmography)
 
@@ -8609,6 +8754,12 @@ def main() -> None:
     args = ap.parse_args(argv)
     res = args.func(args)
     if res is not None:
+        if isinstance(res, dict):
+            prov = _build_provenance(str(args.cmd), args, res)
+            res = {"provenance": prov, **res}
+            if not getattr(args, "quiet_alerts", False):
+                for al in prov["alerts"]:
+                    print(f"[ALERT] {al}", file=sys.stderr)
         print(json.dumps(res, indent=2))
 
 

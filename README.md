@@ -23,8 +23,11 @@ python blindfix.py selftest
 
 ## Subcommands
 
+Every CLI invocation attaches a top-level `provenance` block classifying toolbox membership (`CORE_BLIND_SKY`, `ZERO_ANCHOR_SLAM`, `CONVENTIONAL_TDOA_TOOLBOX`, `EARTH_SYSTEM_SENSE_TOOLBOX`, `SYNTHETIC_VERIFICATION`) and emits `[ALERT]` lines on `stderr` (suppressible via `--quiet-alerts`) whenever known-station triangulation or human RF signals are used.
+
 | Subcommand | Function |
 |---|---|
+| `toolbox` | List categorized toolboxes and pure-natural versus human-signal command tiers. |
 | `selftest` | Run closed-loop synthetic forward-model unit tests checking solver algebra (not empirical RF measurements). |
 | `discover` | Query, filter (`--gps-only`, `--genuine-kiwi`, `--bbox`, `--near`), and GDOP-stratify (`--target`) online global KiwiSDR and Airspy SpyServer receivers. |
 | `harvest` | Capture synchronized multi-station KiwiSDR + SpyServer IQ cohorts (`--max-stations 0` or `--stations-file`) with 16-tap Kaiser-sinc UTC alignment and crystal deskewing (`--out-dir`). |
