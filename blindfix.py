@@ -3644,10 +3644,10 @@ def solve_coldstart_nav(
     # Layer N2 (100% Natural): Co-Timed Gaussian-Pure Upper-HF & Radio-Astronomy Galactic Synchrotron Consensus Stack
     gal_eps = [(float(e["utc"]), float(e["galactic_dicke"]["diff_db"])) for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict) and "diff_db" in e["galactic_dicke"]]
     ll_gal_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
-    gal_series_cands: list[tuple[str, bool, list[tuple[float, float]]]] = []
+    gal_series_cands: list[tuple[str, bool, list[tuple[float, float, float]]]] = []
 
     # Group A: Co-timed upper-HF Gaussian cosmic window (preferring 27.0..29.0 MHz above heavy low-HF F2 refraction, regressed per-clean-epoch against cleanest >=30.5 MHz thermal ref)
-    # Partition into continuous power-on sessions at any reboot/outage gap > 45 min so uncalibrated cold-boot R820T2 gain steps never corrupt sidereal folding
+    # Partition into continuous power-on sessions at any reboot/outage gap > 45 min so uncalibrated cold-boot R820T2 gain steps and thermal slope changes never corrupt sidereal folding
     gal_iono_eps = list(iono_epochs)
     gal_sess_id: dict[float, int] = {}
     n_gal_sess = 1
@@ -3668,27 +3668,54 @@ def solve_coldstart_nav(
             for e_g in sg:
                 gal_sess_id[float(e_g["utc"])] = sid_g
 
-    def _huber_irls_resid(ts_v: np.ndarray, r_mat_v: np.ndarray, y_v: np.ndarray) -> np.ndarray:
-        cols_x = [np.ones(len(ts_v), dtype=np.float64)]
-        if n_gal_sess > 1:
-            sids_v = np.array([gal_sess_id.get(float(tv), 0) for tv in ts_v], dtype=np.int32)
-            for s_k in range(1, n_gal_sess):
-                ind_k = (sids_v == s_k).astype(np.float64)
-                if float(np.sum(ind_k)) >= 8.0:
-                    cols_x.append(ind_k)
-        for j_c in range(r_mat_v.shape[1]):
-            cols_x.append(r_mat_v[:, j_c])
-        x_m = np.column_stack(cols_x)
-        w_h = np.ones(len(y_v), dtype=np.float64)
-        coef_h = np.zeros(x_m.shape[1], dtype=np.float64)
-        for _ in range(6):
-            sw_h = np.sqrt(w_h)
-            coef_h, *_ = np.linalg.lstsq(x_m * sw_h[:, None], y_v * sw_h, rcond=None)
-            r_h = y_v - x_m @ coef_h
-            sc_h = float(np.median(np.abs(r_h - np.median(r_h)))) * 1.4826 + 1e-6
-            u_h = np.abs(r_h) / (1.345 * sc_h)
-            w_h = np.where(u_h <= 1.0, 1.0, 1.0 / np.maximum(u_h, 1e-6))
-        return y_v - x_m @ coef_h
+    def _weighted_median_1d(vals_v: np.ndarray, wts_v: np.ndarray) -> float:
+        if len(vals_v) == 1:
+            return float(vals_v[0])
+        if float(np.ptp(wts_v)) <= 1e-12:
+            return float(np.median(vals_v))
+        ord_w = np.argsort(vals_v)
+        vs_w, ws_w = vals_v[ord_w], wts_v[ord_w]
+        cw_w = np.cumsum(ws_w)
+        half_w = 0.5 * float(cw_w[-1])
+        i_hi_w = int(np.searchsorted(cw_w, half_w, side="left"))
+        if i_hi_w > 0 and abs(float(cw_w[i_hi_w - 1]) - half_w) <= 1e-12:
+            return 0.5 * (float(vs_w[i_hi_w - 1]) + float(vs_w[i_hi_w]))
+        return float(vs_w[min(i_hi_w, len(vs_w) - 1)])
+
+    def _huber_irls_persess(ts_v: np.ndarray, r_mat_v: np.ndarray, y_v: np.ndarray) -> list[tuple[float, float, float]]:
+        """Per-session 3.2-MAD thermal-reference gating, independent Huber IRLS slopes, and inverse-MAD^2 session weights."""
+        sids_v = np.array([gal_sess_id.get(float(tv), 0) for tv in ts_v], dtype=np.int32)
+        rows_out: list[tuple[float, float, float]] = []
+        for s_k in range(n_gal_sess):
+            m_s = sids_v == s_k
+            if int(np.sum(m_s)) < 5:
+                continue
+            ts_s, rm_s, y_s = ts_v[m_s], r_mat_v[m_s], y_v[m_s]
+            inl_s = np.ones(len(ts_s), dtype=bool)
+            for j_c in range(rm_s.shape[1]):
+                med_j = float(np.median(rm_s[:, j_c]))
+                mad_j = float(np.median(np.abs(rm_s[:, j_c] - med_j))) * 1.4826 + 1e-6
+                inl_s &= (np.abs(rm_s[:, j_c] - med_j) <= 3.2 * mad_j)
+            if int(np.sum(inl_s)) < 5 or float(np.std(rm_s[inl_s, 0])) <= 1e-6:
+                continue
+            ts_i, rm_i, y_i = ts_s[inl_s], rm_s[inl_s], y_s[inl_s]
+            x_m = np.column_stack([np.ones(len(y_i), dtype=np.float64), rm_i])
+            w_h = np.ones(len(y_i), dtype=np.float64)
+            coef_h = np.zeros(x_m.shape[1], dtype=np.float64)
+            for _ in range(6):
+                sw_h = np.sqrt(w_h)
+                coef_h, *_ = np.linalg.lstsq(x_m * sw_h[:, None], y_i * sw_h, rcond=None)
+                r_h = y_i - x_m @ coef_h
+                sc_h = float(np.median(np.abs(r_h - np.median(r_h)))) * 1.4826 + 1e-6
+                u_h = np.abs(r_h) / (1.345 * sc_h)
+                w_h = np.where(u_h <= 1.0, 1.0, 1.0 / np.maximum(u_h, 1e-6))
+            r_fin = y_i - x_m @ coef_h
+            sig_mad_s = float(np.median(np.abs(r_fin - np.median(r_fin)))) * 1.4826 + 1e-4
+            wt_s = 1.0 / max(0.04, sig_mad_s * sig_mad_s)
+            for tu_i, rv_i in zip(ts_i.tolist(), r_fin.tolist()):
+                rows_out.append((tu_i, rv_i, wt_s))
+        rows_out.sort(key=lambda r: r[0])
+        return rows_out
 
     hf_g_eps = [e for e in gal_iono_eps if any("gauss_floor_db" in b and b.get("pll_locked", True) for b in (e.get("bands") or []))]
     f_ref_hf_clean: float | None = None
@@ -3720,14 +3747,11 @@ def solve_coldstart_nav(
                         ts_p = np.array([p[0] for p in use_pairs], dtype=np.float64)
                         yf_p = np.array([p[1] for p in use_pairs], dtype=np.float64)
                         yr_p = np.array([p[2] for p in use_pairs], dtype=np.float64)
-                        med_yr = float(np.median(yr_p))
-                        mad_yr = float(np.median(np.abs(yr_p - med_yr))) * 1.4826 + 1e-6
-                        inl_p = np.abs(yr_p - med_yr) <= 3.2 * mad_yr
-                        if int(np.sum(inl_p)) >= 5 and float(np.std(yr_p[inl_p])) > 1e-6:
-                            yd_h = _huber_irls_resid(ts_p[inl_p], yr_p[inl_p][:, None], yf_p[inl_p])
-                            gal_series_cands.append((f"hf_gauss_{fm_h}M", True, list(zip(ts_p[inl_p].tolist(), yd_h.tolist()))))
+                        rows_hf = _huber_irls_persess(ts_p, yr_p[:, None], yf_p)
+                        if len(rows_hf) >= 5 and (rows_hf[-1][0] - rows_hf[0][0]) >= 2700.0:
+                            gal_series_cands.append((f"hf_gauss_{fm_h}M", True, rows_hf))
 
-    # Group B: VHF/UHF Dicke continuum ladder (per-epoch >=50% Gaussian purity, >=25% epoch occupancy, and Huber IRLS multi-band thermal regression)
+    # Group B: VHF/UHF Dicke continuum ladder (per-epoch >=50% Gaussian purity, >=25% epoch occupancy, and per-session Huber IRLS multi-band thermal regression)
     raw_gd_eps = [e for e in gal_iono_eps if isinstance(e.get("galactic_dicke"), dict) and "fl_446_db" in e["galactic_dicke"]]
     used_raw_gd = False
     if len(raw_gd_eps) >= 5 and (float(raw_gd_eps[-1]["utc"]) - float(raw_gd_eps[0]["utc"])) >= 2700.0:
@@ -3758,20 +3782,15 @@ def solve_coldstart_nav(
                         ts_gr = np.array([r[0] for r in use_gd], dtype=np.float64)
                         yk_r = np.array([r[1] for r in use_gd], dtype=np.float64)
                         r_mat = np.array([r[2] for r in use_gd], dtype=np.float64)
-                        inl_gr = np.ones(len(use_gd), dtype=bool)
-                        for j_r in range(r_mat.shape[1]):
-                            med_j = float(np.median(r_mat[:, j_r]))
-                            mad_j = float(np.median(np.abs(r_mat[:, j_r] - med_j))) * 1.4826 + 1e-6
-                            inl_gr &= (np.abs(r_mat[:, j_r] - med_j) <= 3.2 * mad_j)
-                        if int(np.sum(inl_gr)) >= min_occ_gd and float(np.std(r_mat[inl_gr, 0])) > 1e-6:
-                            yd_r = _huber_irls_resid(ts_gr[inl_gr], r_mat[inl_gr], yk_r[inl_gr])
+                        rows_gd = _huber_irls_persess(ts_gr, r_mat, yk_r)
+                        if len(rows_gd) >= min_occ_gd and (rows_gd[-1][0] - rows_gd[0][0]) >= 2700.0:
                             # Above 140 MHz an omni antenna sees <60 K Galactic swing (<0.22 dB); larger std is thermal/RFI drift
-                            if (not lv_k) and float(np.std(yd_r)) > 0.25:
+                            if (not lv_k) and float(np.std([r[1] for r in rows_gd])) > 0.25:
                                 continue
-                            gal_series_cands.append((fl_k, lv_k, list(zip(ts_gr[inl_gr].tolist(), yd_r.tolist()))))
+                            gal_series_cands.append((fl_k, lv_k, rows_gd))
     if not used_raw_gd:
         for key_g, low_vhf in _coherent_galactic_channels(iono_epochs):
-            g_rows = [(float(e["utc"]), float(e["galactic_dicke"][key_g])) for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict) and key_g in e["galactic_dicke"]]
+            g_rows = [(float(e["utc"]), float(e["galactic_dicke"][key_g]), 1.0) for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict) and key_g in e["galactic_dicke"]]
             if len(g_rows) >= 5 and (g_rows[-1][0] - g_rows[0][0]) >= 2700.0:
                 gal_series_cands.append((key_g, low_vhf, g_rows))
 
@@ -3783,8 +3802,9 @@ def solve_coldstart_nav(
             span_ch_s = g_ch_rows[-1][0] - g_ch_rows[0][0]
             # Over multi-week archives (>=15 days, 2*dphi >= 0.52 rad), decouple 24.000h/12.000h solar room-thermal harmonics from 23h56m04s sidereal phase
             if span_ch_s >= 1_296_000.0 and len(g_ch_rows) >= 240:
-                t_raw_g = np.array([tu_g for tu_g, _ in g_ch_rows], dtype=np.float64)
-                y_raw_g = np.array([df_g for _, df_g in g_ch_rows], dtype=np.float64)
+                t_raw_g = np.array([tu_g for tu_g, _, _ in g_ch_rows], dtype=np.float64)
+                y_raw_g = np.array([df_g for _, df_g, _ in g_ch_rows], dtype=np.float64)
+                w_raw_g = [wt_g for _, _, wt_g in g_ch_rows]
                 y_c_g = y_raw_g - float(np.mean(y_raw_g))
                 ph_sun = (2.0 * math.pi / 86400.0) * (t_raw_g - float(t_raw_g[0]))
                 dphi_sid = (2.0 * math.pi / (365.2422 * 86400.0)) * span_ch_s
@@ -3795,22 +3815,25 @@ def solve_coldstart_nav(
                 reg_sun = np.diag([lam_sun1, lam_sun1, lam_sun2, lam_sun2])
                 c_sun = np.linalg.solve(b_sun.T @ b_sun + reg_sun, b_sun.T @ y_c_g)
                 y_det_g = y_c_g - b_sun @ c_sun
-                g_ch_rows = list(zip(t_raw_g.tolist(), y_det_g.tolist()))
+                g_ch_rows = list(zip(t_raw_g.tolist(), y_det_g.tolist(), w_raw_g))
             if len(g_ch_rows) <= 64:
-                gmst_sl = np.array([float(j2000_solar_gmst(tu_g)[0]) % (2.0 * math.pi) for tu_g, _ in g_ch_rows], dtype=np.float64)
-                y_gal = np.array([df_g for _, df_g in g_ch_rows], dtype=np.float64)
+                gmst_sl = np.array([float(j2000_solar_gmst(tu_g)[0]) % (2.0 * math.pi) for tu_g, _, _ in g_ch_rows], dtype=np.float64)
+                y_gal = np.array([df_g for _, df_g, _ in g_ch_rows], dtype=np.float64)
                 enough_sid = len(g_ch_rows) >= 5 and span_ch_s >= 2700.0
             else:
-                sid_buckets: dict[int, list[tuple[float, float]]] = {}
-                for tu_g, df_g in g_ch_rows:
+                sid_buckets: dict[int, list[tuple[float, float, float]]] = {}
+                for tu_g, df_g, wt_g in g_ch_rows:
                     gmst_r_g = float(j2000_solar_gmst(tu_g)[0])
-                    sid_buckets.setdefault(int((math.degrees(gmst_r_g) % 360.0) // 7.5), []).append((gmst_r_g, df_g))
+                    sid_buckets.setdefault(int((math.degrees(gmst_r_g) % 360.0) // 7.5), []).append((gmst_r_g, df_g, wt_g))
                 enough_sid = len(sid_buckets) >= 5
                 gmst_sl = np.array(
                     [math.atan2(np.mean([math.sin(x[0]) for x in sid_buckets[k]]), np.mean([math.cos(x[0]) for x in sid_buckets[k]])) % (2.0 * math.pi) for k in sorted(sid_buckets)],
                     dtype=np.float64,
                 )
-                y_gal = np.array([float(np.median([x[1] for x in sid_buckets[k]])) for k in sorted(sid_buckets)], dtype=np.float64)
+                y_gal = np.array(
+                    [_weighted_median_1d(np.array([x[1] for x in sid_buckets[k]], dtype=np.float64), np.array([x[2] for x in sid_buckets[k]], dtype=np.float64)) for k in sorted(sid_buckets)],
+                    dtype=np.float64,
+                )
             if enough_sid and float(np.max(y_gal) - np.min(y_gal)) >= (0.14 if low_vhf else 0.10):
                 f_idx = ((gmst_sl[:, None] + lons_rad[None, :]) % (2.0 * math.pi)) * (72.0 / (2.0 * math.pi))
                 i0_g = np.floor(f_idx).astype(np.int32) % 72
@@ -9058,11 +9081,42 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             and geodesic_distance_km(float(res_hi_nav["map_lat_deg"]), float(res_hi_nav["map_lon_deg"]), hi_lat_t, hi_lon_t) <= 350.0
         )
 
+        # Synthetic multi-session Galactic thermal-step & flipped-slope inverse-variance weighting check
+        rng_ms = np.random.default_rng(2028)
+        ms_lat_t, ms_lon_t = 40.5, -74.0
+        i_ms_la = int(np.argmin(np.abs(lats_st - ms_lat_t)))
+        ms_eps = []
+        # Session 1 (72 h clean): slope +0.75 on fl_446_db (~62 dB), noise 0.05 dB
+        for k_m in range(288):
+            tu_m = 1_735_689_600.0 + k_m * 900.0
+            gm_m = float(j2000_solar_gmst(tu_m)[0])
+            t_g_m = float(np.interp((gm_m + math.radians(ms_lon_t)) % (2.0 * math.pi), lst_grid_st, t_ant_map_st[i_ms_la], period=2.0 * math.pi))
+            r446_m = 62.0 + 0.85 * math.sin(2.0 * math.pi * k_m / 37.0) + 0.65 * (k_m / 288.0) + float(rng_ms.normal(0.0, 0.04))
+            f49_m = 50.5 + 0.75 * (r446_m - 62.0) + 1.15 * math.log1p(0.85 * t_g_m) + float(rng_ms.normal(0.0, 0.05))
+            ms_eps.append({"utc": tu_m, "bands": [], "galactic_dicke": {"fl_49_db": round(f49_m, 3), "fl_446_db": round(r446_m, 3), "fl_49_db_gauss_bins": 680, "fl_446_db_gauss_bins": 680}})
+        # Session 2 after 2 h reboot gap (36 h noisy): -4.0 dB ref gain step, flipped thermal slope -0.60, 8x noise + excursion
+        for k_m in range(144):
+            tu_m = 1_735_689_600.0 + 288 * 900.0 + 7200.0 + k_m * 900.0
+            gm_m = float(j2000_solar_gmst(tu_m)[0])
+            t_g_m = float(np.interp((gm_m + math.radians(ms_lon_t)) % (2.0 * math.pi), lst_grid_st, t_ant_map_st[i_ms_la], period=2.0 * math.pi))
+            r446_m = 58.0 + 1.05 * math.cos(2.0 * math.pi * k_m / 41.0) - 0.50 * (k_m / 144.0) + float(rng_ms.normal(0.0, 0.07))
+            exc_m = -2.8 if 24 <= k_m < 56 else 0.0
+            f49_m = 51.2 - 0.60 * (r446_m - 58.0) + 1.15 * math.log1p(0.85 * t_g_m) + exc_m + float(rng_ms.normal(0.0, 0.42))
+            ms_eps.append({"utc": tu_m, "bands": [], "galactic_dicke": {"fl_49_db": round(f49_m, 3), "fl_446_db": round(r446_m, 3), "fl_49_db_gauss_bins": 680, "fl_446_db_gauss_bins": 680}})
+        ms_surv_p = pathlib.Path(td_inv) / "ms_gal_ivw.json"
+        ms_surv_p.write_text(json.dumps({"ionosphere_epochs": ms_eps}), encoding="utf-8")
+        res_ms_nav = solve_coldstart_nav(str(ms_surv_p), no_satellites=True, no_pilot=True, natural_only=True)
+        ok_gal_ms = bool(
+            "natural_galactic_synchrotron" in res_ms_nav.get("stacked_layers", [])
+            and geodesic_distance_km(float(res_ms_nav["map_lat_deg"]), float(res_ms_nav["map_lon_deg"]), ms_lat_t, ms_lon_t) <= 450.0
+            and float(res_ms_nav.get("hemisphere_probability", 0.0)) >= 0.85
+        )
+
     all_ok = (
         all_ok and ok_clock and ok_ori_sat and ok_ori_sw and ok_arr_pw and ok_arr_tr and ok_arr_fd
         and ok_sense_oc and ok_sense_sh and ok_sense_fl and ok_audit and ok_tectonic and ok_sprites
         and ok_grid and ok_cosmo and ok_slam and ok_deskew and ok_inspect and ok_gran_sw and ok_tomo_q
-        and ok_hi_stack
+        and ok_hi_stack and ok_gal_ms
     )
 
     out = {
@@ -9106,6 +9160,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             "continental_grid_synchrophasor_ok": bool(ok_grid),
             "tabula_rasa_alien_cosmography_ok": bool(ok_cosmo),
             "hi21cm_stack_birdie_excision_ok": bool(ok_hi_stack),
+            "galactic_multisession_ivw_ok": bool(ok_gal_ms),
         },
         "synthetic_forward_model_unit_tests": bench_results,
     }
