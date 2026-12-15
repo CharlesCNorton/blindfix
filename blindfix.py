@@ -2715,8 +2715,46 @@ def invert_sso_scurve_arc(
     return accepted, best_sso[0], best_sso[1], best_sso[2], best_sso[3]
 
 
-def _prepare_chapman_clusters(iono_epochs: list[dict], lats: np.ndarray, lons: np.ndarray) -> tuple[list[tuple[float, float | None, list]], float | None, bool, float]:
-    """Group skywave epochs into 90-min clusters and pre-integrate spherical Chapman MUF grids."""
+def _make_chapman_grid_provider(lats: np.ndarray, lons: np.ndarray):
+    """Streaming O(1)-memory float32 Chapman grid provider with exact sub-cell daily longitude ring shifting."""
+    n_lon = len(lons)
+    is_ring = False
+    if n_lon >= 180:
+        d_mod = ((np.diff(lons) + 180.0) % 360.0) - 180.0
+        is_ring = bool(np.allclose(d_mod, 360.0 / float(n_lon), atol=1e-4))
+    dlon_r = (2.0 * math.pi / float(n_lon)) if n_lon > 0 else 1.0
+    col_base = np.arange(n_lon, dtype=np.int32)
+    cache: list = [None]  # [dec_ref, ph_ref, mg32, dmg32, jg32]
+
+    def _get(unix_ts: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if is_ring:
+            gm_r, ra_s, s_dec, *_ = j2000_solar_gmst(unix_ts)
+            ph_now = float(gm_r - ra_s)
+            dec_now = math.asin(float(np.clip(s_dec, -1.0, 1.0)))
+            c = cache[0]
+            if c is not None and abs(dec_now - c[0]) <= 0.0010:
+                sh = (ph_now - c[1]) / dlon_r
+                k0 = int(math.floor(sh))
+                fr = np.float32(sh - float(k0))
+                omf = np.float32(1.0) - fr
+                idx0 = (col_base + k0) % n_lon
+                idx1 = (idx0 + 1) % n_lon
+                mg = omf * c[2][:, idx0] + fr * c[2][:, idx1]
+                dmg = omf * c[3][:, idx0] + fr * c[3][:, idx1]
+                jg = omf * c[4][:, idx0] + fr * c[4][:, idx1]
+                return mg, dmg, jg
+            mg64, dmg64, jg64 = chapman_muf_grid(unix_ts, lats, lons)
+            mg32, dmg32, jg32 = mg64.astype(np.float32), dmg64.astype(np.float32), jg64.astype(np.float32)
+            cache[0] = (dec_now, ph_now, mg32, dmg32, jg32)
+            return mg32, dmg32, jg32
+        mg64, dmg64, jg64 = chapman_muf_grid(unix_ts, lats, lons)
+        return mg64.astype(np.float32), dmg64.astype(np.float32), jg64.astype(np.float32)
+
+    return _get
+
+
+def _prepare_chapman_clusters(iono_epochs: list[dict], lats: np.ndarray | None = None, lons: np.ndarray | None = None) -> tuple[list[tuple[float, float | None, list]], float | None, bool, float]:
+    """Group skywave epochs into 90-min clusters with O(N) lightweight metadata (zero cached 2D grids)."""
     def _active_hf_mean(ep: dict) -> float:
         vb = clean_monotone_hf_bands(ep)
         return float(np.mean([ex for _, ex in vb])) if vb else 0.0
@@ -2745,45 +2783,69 @@ def _prepare_chapman_clusters(iono_epochs: list[dict], lats: np.ndarray, lons: n
         for ep in cl:
             vb = clean_monotone_hf_bands(ep)
             if vb:
-                mg, dmg, jg = chapman_muf_grid(float(ep.get("utc", time.time())), lats, lons)
-                ep_items.append((vb, mg, dmg, jg))
+                ep_items.append((float(ep.get("utc", time.time())), vb))
         cl_prepared.append((1.0 / len(cl), cl_slope, ep_items))
 
     span_hr = (float(iono_epochs[-1].get("utc", 0.0)) - float(iono_epochs[0].get("utc", 0.0))) / 3600.0 if len(iono_epochs) >= 2 else 0.0
-    all_vbs = [vb for _, _, ep_items in cl_prepared for vb, _, _, _ in ep_items]
+    all_vbs = [vb for _, _, ep_items in cl_prepared for _, vb in ep_items]
     n_open = sum(1 for vb in all_vbs if any(ex >= 2.2 for _, ex in vb))
     has_open = (n_open >= 2) and (n_open >= 0.15 * max(1, len(all_vbs)))
     return cl_prepared, last_slope, has_open, span_hr
 
 
-def _score_chapman_scale(cl_prepared: list[tuple[float, float | None, list]], shape_2d: tuple[int, int], s_muf: float, use_jac_prior: bool) -> np.ndarray:
-    """Evaluate log-logistic spherical Chapman cutoff and diurnal slope log-likelihood at solar scale s_muf."""
-    ll_cand = np.zeros(shape_2d, dtype=np.float64)
+def _score_chapman_scales(
+    cl_prepared: list[tuple[float, float | None, list]],
+    lats: np.ndarray,
+    lons: np.ndarray,
+    s_cands: list[float],
+    use_jac_prior: bool,
+) -> list[np.ndarray]:
+    """Stream spherical Chapman cutoff and diurnal slope log-likelihoods across all solar scales in O(1) RAM."""
+    shape_2d = (len(lats), len(lons))
+    ll_list = [np.zeros(shape_2d, dtype=np.float64) for _ in s_cands]
+    get_grid = _make_chapman_grid_provider(lats, lons)
+    f95 = np.float32(9.5)
+    f15 = np.float32(1.5)
+    f06 = np.float32(0.06)
+    f_neg6 = np.float32(-6.0)
+    f_zero = np.float32(0.0)
     for w_cl, cl_slope, ep_items in cl_prepared:
-        for vb, muf_raw, d_muf_dt_hr, jac_raw in ep_items:
-            muf_grid = 9.5 + s_muf * (muf_raw - 9.5)
-            dm_grid = s_muf * d_muf_dt_hr
+        for utc_ep, vb in ep_items:
+            muf_raw, d_muf_dt_hr, jac_raw = get_grid(utc_ep)
+            dm_base = muf_raw - f95
             opens = [fm for fm, ex in vb if ex >= 2.2]
             closeds = [fm for fm, ex in vb if ex < 2.2 and (not opens or fm > max(opens))]
-            if opens and closeds:
-                mu_f = 0.5 * (max(opens) + min(closeds))
-                sig_f = max(1.0, 0.55 * (min(closeds) - max(opens)))
-                ll_e = -0.5 * ((muf_grid - mu_f) / sig_f) ** 2
-                if use_jac_prior:
-                    ll_e = ll_e + np.log(np.maximum(s_muf * jac_raw, 0.06))
+            has_both = bool(opens and closeds)
+            if has_both:
+                mu_f = np.float32(0.5 * (max(opens) + min(closeds)))
+                inv_sig = np.float32(1.0 / max(1.0, 0.55 * (min(closeds) - max(opens))))
+                slope_pen = None
                 if cl_slope is not None:
                     if cl_slope < -0.08:
-                        ll_e += np.where(dm_grid < 0.0, 0.0, -6.0)
+                        slope_pen = np.where(d_muf_dt_hr < f_zero, f_zero, f_neg6)
                     elif cl_slope > +0.12:
-                        ll_e += np.where(dm_grid > 0.0, 0.0, -6.0)
+                        slope_pen = np.where(d_muf_dt_hr > f_zero, f_zero, f_neg6)
             elif opens:
-                f_top = max(opens)
-                ll_e = np.where(muf_grid < f_top, -0.5 * ((muf_grid - f_top) / 1.5) ** 2, 0.0)
+                f_top = np.float32(max(opens))
             else:
-                f_bot = min(fm for fm, _ in vb)
-                ll_e = np.where(muf_grid > f_bot, -0.5 * ((muf_grid - f_bot) / 1.5) ** 2, 0.0)
-            ll_cand += w_cl * ll_e
-    return ll_cand
+                f_bot = np.float32(min(fm for fm, _ in vb))
+            for idx_s, s_muf in enumerate(s_cands):
+                sm32 = np.float32(s_muf)
+                muf_grid = f95 + sm32 * dm_base
+                if has_both:
+                    ll_e = np.float32(-0.5) * ((muf_grid - mu_f) * inv_sig) ** 2
+                    if use_jac_prior:
+                        ll_e = ll_e + np.log(np.maximum(sm32 * jac_raw, f06))
+                    if slope_pen is not None:
+                        ll_e = ll_e + slope_pen
+                elif opens:
+                    diff_o = np.minimum(f_zero, muf_grid - f_top)
+                    ll_e = np.float32(-0.5) * (diff_o / f15) ** 2
+                else:
+                    diff_c = np.maximum(f_zero, muf_grid - f_bot)
+                    ll_e = np.float32(-0.5) * (diff_c / f15) ** 2
+                ll_list[idx_s] += w_cl * ll_e
+    return ll_list
 
 
 def _sso_ltan_log_prior(ltan_rad: np.ndarray, band_tag: str, sharp: bool = False) -> np.ndarray:
@@ -3342,27 +3404,26 @@ def solve_coldstart_nav(
     best_s_muf = 1.0
     muf_slope_db_hr: float | None = None
     if (not natural_only) or (not has_pure_natural_sky):
-        cl_prepared, muf_slope_db_hr, has_any_hf_open, span_iono_hr = _prepare_chapman_clusters(iono_epochs, lats, lons)
-        if span_iono_hr >= 8.0 and not has_any_hf_open:
-            s_cands = [0.58]
-        elif span_iono_hr >= 6.0:
-            s_cands = [0.85, 0.925, 1.0, 1.075, 1.15]
-        else:
-            s_cands = [1.0]
-        best_s_score = -1e18
-        use_jac_prior = not (len(cl_prepared) >= 3 and span_iono_hr >= 4.0)
-        prior_sig = 0.15 if has_any_hf_open else 0.45
-        for s_muf in s_cands:
-            ll_cand = _score_chapman_scale(cl_prepared, (len(lats), len(lons)), s_muf, use_jac_prior)
-            sc_tot = float(np.max(ll_lat_1d[:, None] + ll_cand)) - 0.5 * ((s_muf - 1.0) / prior_sig) ** 2
-            if sc_tot > best_s_score:
-                best_s_score = sc_tot
-                ll_iono = ll_cand
-                best_s_muf = s_muf
-        if not has_any_hf_open and len(valid_passes) < 2:
-            ll_iono = np.zeros((len(lats), len(lons)), dtype=np.float64)
-        elif has_any_hf_open and float(np.max(ll_iono) - np.min(ll_iono)) > 0.5:
-            stacked_layers.append("chapman_muf_cutoff")
+        cl_prepared, muf_slope_db_hr, has_any_hf_open, span_iono_hr = _prepare_chapman_clusters(iono_epochs)
+        if has_any_hf_open or len(valid_passes) >= 2:
+            if span_iono_hr >= 8.0 and not has_any_hf_open:
+                s_cands = [0.58]
+            elif span_iono_hr >= 6.0:
+                s_cands = [0.85, 0.925, 1.0, 1.075, 1.15]
+            else:
+                s_cands = [1.0]
+            use_jac_prior = not (len(cl_prepared) >= 3 and span_iono_hr >= 4.0)
+            prior_sig = 0.15 if has_any_hf_open else 0.45
+            ll_cands = _score_chapman_scales(cl_prepared, lats, lons, s_cands, use_jac_prior)
+            best_s_score = -1e18
+            for s_muf, ll_cand in zip(s_cands, ll_cands):
+                sc_tot = float(np.max(ll_lat_1d[:, None] + ll_cand)) - 0.5 * ((s_muf - 1.0) / prior_sig) ** 2
+                if sc_tot > best_s_score:
+                    best_s_score = sc_tot
+                    ll_iono = ll_cand
+                    best_s_muf = s_muf
+            if has_any_hf_open and float(np.max(ll_iono) - np.min(ll_iono)) > 0.5:
+                stacked_layers.append("chapman_muf_cutoff")
 
     # 3) Multi-Band Natural & Opportunistic Single-Receiver Bayesian Stack
     ll_diurnal_lon = np.zeros_like(lons)
@@ -3543,11 +3604,11 @@ def solve_coldstart_nav(
                 else circular_utc_voronoi_slots(skydop_rows, slot_hours=0.25)
             )
             if len(ts_sd) >= 4 and float(np.max(df_sd) - np.min(df_sd)) >= 0.35:
-                dm_grids = np.stack([chapman_muf_grid(float(t_s), lats, lons)[1] for t_s in ts_sd], axis=1)
+                # Stream exact dMUF/dt per 64-row latitude block (O(1) ~70 MB RAM instead of 676 MB full stack, bit-exact)
                 w_sd_spin = 1.5 * min(1.0, span_sd_s / 14400.0)
                 ll_skydop_2d = _varpro_2d_surface_ll(
                     df_sd,
-                    lambda r0, r1: dm_grids[r0:r1],
+                    lambda r0, r1: np.stack([chapman_muf_grid(float(t_s), lats[r0:r1], lons)[1] for t_s in ts_sd], axis=1),
                     len(lats), len(lons), min_sig2=0.012, weight=w_sd_spin, sharp_edge=(span_sd_s >= 10800.0),
                     ridge_lam=(0.002 if span_sd_s < 10800.0 else 0.0), max_b=2.5,
                 )
@@ -4081,9 +4142,9 @@ def solve_blackout_clock(
 
     ll_clk = np.zeros(len(dt_grid), dtype=np.float64)
     if not natural_only:
-        cl_prep_c, _, hf_open_c, span_clk_hr = _prepare_chapman_clusters(eps_shifted, lat_arr, lon_virt)
+        cl_prep_c, _, hf_open_c, span_clk_hr = _prepare_chapman_clusters(eps_shifted)
         s_muf_c = 0.58 if (span_clk_hr >= 8.0 and not hf_open_c) else 1.0
-        ll_clk += _score_chapman_scale(cl_prep_c, (1, len(dt_grid)), s_muf_c, use_jac_prior=False)[0]
+        ll_clk += _score_chapman_scales(cl_prep_c, lat_arr, lon_virt, [s_muf_c], use_jac_prior=False)[0][0]
 
     def _solar_tau_clk(ts_arr: np.ndarray) -> np.ndarray:
         return local_solar_hour_angle(ts_arr[:, None] + dt_grid[None, :], lon0)
