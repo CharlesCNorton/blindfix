@@ -3851,24 +3851,28 @@ def solve_coldstart_nav(
                     ridge_lam=((0.00035 if low_vhf else 0.0008) * r_decay), max_b=(5.5 if low_vhf else 3.0),
                 )
                 ib_g, jb_g = np.unravel_index(int(np.argmax(ll_b)), ll_b.shape)
-                eval_surfaces.append((nm_g, low_vhf, float(lats[ib_g]), float(lons[jb_g]), ll_b))
+                g_best_b = (1.0 - fr_g[:, jb_g]) * t_ant_map[ib_g, i0_g[:, jb_g]] + fr_g[:, jb_g] * t_ant_map[ib_g, i1_g[:, jb_g]]
+                if low_vhf:
+                    g_best_b = np.log1p(0.85 * g_best_b)
+                yc_b = y_gal - float(np.mean(y_gal))
+                gc_b = g_best_b - float(np.mean(g_best_b))
+                r_corr_b = max(0.05, float(np.dot(yc_b, gc_b) / (math.sqrt(float(np.dot(yc_b, yc_b) * np.dot(gc_b, gc_b))) + 1e-18)))
+                eval_surfaces.append((nm_g, low_vhf, float(lats[ib_g]), float(lons[jb_g]), r_corr_b, ll_b))
 
         if eval_surfaces:
             k_ev = len(eval_surfaces)
+            r_fit_g = np.array([e_s[4] for e_s in eval_surfaces], dtype=np.float64)
             if k_ev >= 3:
                 aff_g = np.array([
                     sum(math.exp(-0.5 * (float(geodesic_distance_km(eval_surfaces[i_e][2], eval_surfaces[i_e][3], eval_surfaces[j_e][2], eval_surfaces[j_e][3])) / 2800.0) ** 2) for j_e in range(k_ev) if j_e != i_e)
                     for i_e in range(k_ev)
                 ], dtype=np.float64)
-                if float(np.max(aff_g)) >= 0.12:
-                    w_raw_g = aff_g * aff_g
-                    w_vec_g = w_raw_g / math.sqrt(float(np.sum(w_raw_g * w_raw_g)) + 1e-18)
-                else:
-                    w_vec_g = np.full(k_ev, 1.0 / math.sqrt(k_ev), dtype=np.float64)
+                w_raw_g = (aff_g * aff_g * r_fit_g) if float(np.max(aff_g)) >= 0.12 else r_fit_g
             else:
-                w_vec_g = np.full(k_ev, 1.0 / math.sqrt(k_ev), dtype=np.float64)
+                w_raw_g = r_fit_g
+            w_vec_g = w_raw_g / math.sqrt(float(np.sum(w_raw_g * w_raw_g)) + 1e-18)
             scale_gal = 1.0 if len(valid_passes) < 2 else 0.5
-            for w_ch, (_, _, _, _, ll_b) in zip(w_vec_g, eval_surfaces):
+            for w_ch, (_, _, _, _, _, ll_b) in zip(w_vec_g, eval_surfaces):
                 if float(w_ch) > 1e-4:
                     ll_gal_2d += (scale_gal * float(w_ch)) * ll_b
             stacked_layers.append("natural_galactic_synchrotron")
@@ -7611,31 +7615,46 @@ def solve_sense(args: argparse.Namespace) -> dict:
                         if snr_c > best_chan[0]:
                             best_chan = (snr_c, fn_cand, c_sig, f_off_rf, h_snrs)
                 _, f_nom, sig, f_off_win, h_snrs_win = best_chan
-                tv = np.arange(len(sig), dtype=np.float64) / fs
-                dec_g = max(1, int(round(fs / 20.0)))
-                fs_g = fs / float(dec_g)
-                ng = len(sig) // dec_g
-                lp_len = min(max(9, ng // 10), 51)
-                if lp_len % 2 == 0:
-                    lp_len -= 1
-                lp_k = np.hanning(lp_len) / np.sum(np.hanning(lp_len))
+                n_sig = len(sig)
+                fs_g = min(20.0, fs)
+                n_dec = max(32, int(round((n_sig / fs) * fs_g)))
+                fs_g = (float(n_dec) * fs) / float(n_sig)
+                is_cplx_s = np.iscomplexobj(sig)
+                x_s = np.fft.fft(sig) if is_cplx_s else np.fft.rfft(sig)
+                fg_s = np.fft.fftfreq(n_sig, 1.0 / fs) if is_cplx_s else np.fft.rfftfreq(n_sig, 1.0 / fs)
+                df_bin_s = fs / float(n_sig)
+                bw_grid = 1.25
+                trim_e = min(max(4, int(round(1.5 * fs_g))), max(4, n_dec // 6))
+
+                def _demod_grid_harm(f_bb_tgt: float, k_harm: int) -> np.ndarray:
+                    z_fd = np.zeros(n_dec, dtype=np.complex128)
+                    k0_b = int(round(f_bb_tgt / df_bin_s))
+                    f_rem_b = f_bb_tgt - float(k0_b) * df_bin_s
+                    m_b = np.abs(fg_s - f_bb_tgt) <= bw_grid
+                    if np.any(m_b):
+                        idxs_b = np.where(m_b)[0]
+                        f_rel_b = fg_s[idxs_b] - f_bb_tgt
+                        taper_b = 0.5 * (1.0 + np.cos(math.pi * f_rel_b / bw_grid))
+                        k_src_b = np.round(fg_s[idxs_b] / df_bin_s).astype(np.int64)
+                        dst_b = (k_src_b - k0_b) % n_dec
+                        z_fd[dst_b] = x_s[idxs_b] * taper_b
+                    z_lp_b = np.fft.ifft(z_fd)
+                    z_c = z_lp_b[trim_e : n_dec - trim_e]
+                    return (np.angle(z_c[1:] * np.conj(z_c[:-1])) * (fs_g / (2.0 * math.pi)) - f_rem_b) / float(k_harm)
+
                 df_acc, w_acc = None, 0.0
                 for idx_h, k_h in enumerate((1, 2, 3)):
                     f_bb_h = k_h * f_nom - f_off_win
                     if abs(f_bb_h) >= 0.46 * fs or h_snrs_win[idx_h] < 3.5:
                         continue
-                    z_bb = sig[: ng * dec_g] * np.exp(-2j * math.pi * f_bb_h * tv[: ng * dec_g])
-                    z_lp = np.convolve(z_bb.reshape(ng, dec_g).mean(axis=1), lp_k, mode="valid")
+                    df_k = _demod_grid_harm(f_bb_h, k_h)
                     w_h = float(h_snrs_win[idx_h]) ** 2
-                    df_k = (np.gradient(np.unwrap(np.angle(z_lp))) * (fs_g / (2.0 * math.pi))) / float(k_h)
                     df_acc = (w_h * df_k) if df_acc is None else (df_acc + w_h * df_k)
                     w_acc += w_h
                 if df_acc is None:
-                    z_bb0 = sig[: ng * dec_g] * np.exp(-2j * math.pi * (f_nom - f_off_win) * tv[: ng * dec_g])
-                    z_lp0 = np.convolve(z_bb0.reshape(ng, dec_g).mean(axis=1), lp_k, mode="valid")
-                    df_acc, w_acc = np.gradient(np.unwrap(np.angle(z_lp0))) * (fs_g / (2.0 * math.pi)), 1.0
+                    df_acc, w_acc = _demod_grid_harm(f_nom - f_off_win, 1), 1.0
                 df = df_acc / max(1e-18, w_acc)
-                ts = (t0_g if t0_g > 1e8 else 0.0) + (np.arange(len(df), dtype=np.float64) + 0.5 * (lp_len - 1)) / fs_g
+                ts = (t0_g if t0_g > 1e8 else 0.0) + (np.arange(len(df), dtype=np.float64) + float(trim_e) + 0.5) / fs_g
                 max_needle = max(h_snrs_win)
             grid_nodes.append({"lat": sla, "lon": slo, "t": ts, "df": df, "f_nom": f_nom, "snr_pk": max_needle})
 
