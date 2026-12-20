@@ -3708,14 +3708,44 @@ def solve_coldstart_nav(
     gal_series_cands: list[tuple[str, bool, list[tuple[float, float, float]]]] = []
 
     # Group A: Co-timed upper-HF Gaussian cosmic window (preferring 27.0..29.0 MHz above heavy low-HF F2 refraction, regressed per-clean-epoch against cleanest >=30.5 MHz thermal ref)
-    # Partition into continuous power-on sessions at any reboot/outage gap > 45 min so uncalibrated cold-boot R820T2 gain steps and thermal slope changes never corrupt sidereal folding
+    # Partition into continuous hardware-gain sessions at any outage > 45 min, or at any fast restart / session_id change that shifts the 446 MHz reference floor by >= 1.5 dB
     gal_iono_eps = list(iono_epochs)
     gal_sess_id: dict[float, int] = {}
     n_gal_sess = 1
     if len(gal_iono_eps) >= 6:
+        t0_gal_all = float(gal_iono_eps[0]["utc"])
+        cruise_dts_g = [
+            float(gal_iono_eps[i_d]["utc"]) - float(gal_iono_eps[i_d - 1]["utc"])
+            for i_d in range(1, len(gal_iono_eps))
+            if (float(gal_iono_eps[i_d]["utc"]) - t0_gal_all) > 21600.0
+        ]
+        med_dt_g = float(np.median(cruise_dts_g)) if len(cruise_dts_g) >= 8 else 900.0
+
+        def _ref446_med(sub_e: list[dict]) -> float | None:
+            vals_r = [float(x["galactic_dicke"]["fl_446_db"]) for x in sub_e if isinstance(x.get("galactic_dicke"), dict) and "fl_446_db" in x["galactic_dicke"]]
+            return float(np.median(vals_r)) if len(vals_r) >= 4 else None
+
         segs_g: list[list[dict]] = [[gal_iono_eps[0]]]
-        for e_g in gal_iono_eps[1:]:
-            if float(e_g["utc"]) - float(segs_g[-1][-1]["utc"]) > 2700.0:
+        for idx_eg in range(1, len(gal_iono_eps)):
+            e_g = gal_iono_eps[idx_eg]
+            tu_g = float(e_g["utc"])
+            tp_g = float(segs_g[-1][-1]["utc"])
+            dt_g = tu_g - tp_g
+            sid_c = e_g.get("session_id")
+            sid_p = segs_g[-1][-1].get("session_id")
+            split_g = False
+            if dt_g > 2700.0:
+                split_g = True
+            else:
+                restart_cand = ((sid_c is not None or sid_p is not None) and sid_c != sid_p) or (
+                    sid_c is None and sid_p is None and (tu_g - t0_gal_all) > 21600.0 and len(cruise_dts_g) >= 8 and med_dt_g >= 600.0 and dt_g < 0.82 * med_dt_g
+                )
+                if restart_cand:
+                    m_pre = _ref446_med(segs_g[-1][-20:])
+                    m_post = _ref446_med(gal_iono_eps[idx_eg : min(len(gal_iono_eps), idx_eg + 20)])
+                    if m_pre is not None and m_post is not None and abs(m_post - m_pre) >= 1.5:
+                        split_g = True
+            if split_g:
                 segs_g.append([e_g])
             else:
                 segs_g[-1].append(e_g)
@@ -8198,6 +8228,7 @@ def run_survey(args: argparse.Namespace) -> dict:
         return hf_int_s
 
     next_hf_t = t_start
+    surv_session_id = int(round(t_start))
     cluster_idx = len({p.name.split("_")[1] for p in out_dir.glob("pass_c*_p*.json") if "_" in p.name})
     next_cl_start = t_start
     cl_passes_done = 0
@@ -8273,6 +8304,7 @@ def run_survey(args: argparse.Namespace) -> dict:
         if now >= next_hf_t:
             try:
                 ep = _measure_hf_skywave_epoch(include_satellites=(not no_sats), natural_only=nat_only)
+                ep["session_id"] = surv_session_id
                 iono_epochs.append(ep)
                 # Optional end-of-epoch passive 1,420.4058 MHz folded 21 cm HI accumulation (after cold HF/VHF sweeps so silicon cools 12+ min before next epoch)
                 if with_hi and _archive_span_hr() >= 1.0:
@@ -9174,9 +9206,9 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             r446_m = 62.0 + 0.85 * math.sin(2.0 * math.pi * k_m / 37.0) + 0.65 * (k_m / 288.0) + float(rng_ms.normal(0.0, 0.04))
             f49_m = 50.5 + 0.75 * (r446_m - 62.0) + 1.15 * math.log1p(0.85 * t_g_m) + float(rng_ms.normal(0.0, 0.05))
             ms_eps.append({"utc": tu_m, "bands": [], "galactic_dicke": {"fl_49_db": round(f49_m, 3), "fl_446_db": round(r446_m, 3), "fl_49_db_gauss_bins": 680, "fl_446_db_gauss_bins": 680}})
-        # Session 2 after 2 h reboot gap (36 h noisy): -4.0 dB ref gain step, flipped thermal slope -0.60, 8x noise + excursion
+        # Session 2 after 8-min fast auto-restart (36 h noisy): -4.0 dB ref gain step, flipped thermal slope -0.60, 8x noise + excursion
         for k_m in range(144):
-            tu_m = 1_735_689_600.0 + 288 * 900.0 + 7200.0 + k_m * 900.0
+            tu_m = 1_735_689_600.0 + 287 * 900.0 + 480.0 + k_m * 900.0
             gm_m = float(j2000_solar_gmst(tu_m)[0])
             t_g_m = float(np.interp((gm_m + math.radians(ms_lon_t)) % (2.0 * math.pi), lst_grid_st, t_ant_map_st[i_ms_la], period=2.0 * math.pi))
             r446_m = 58.0 + 1.05 * math.cos(2.0 * math.pi * k_m / 41.0) - 0.50 * (k_m / 144.0) + float(rng_ms.normal(0.0, 0.07))
