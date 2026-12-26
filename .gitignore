@@ -10,5 +10,8 @@ captures/
 *diurnal*.json
 *solution*.json
 *status*.json
+*.jsonl
+*.bak
+*.corrupt*
 *.log
 *.tmp
