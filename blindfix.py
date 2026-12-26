@@ -1,30 +1,9 @@
 #!/usr/bin/env python3
-"""blindfix.py -- Almanac-free, geographic-data-free, zero-bit terrestrial geolocation,
-sky-noise tomography, unlocked interferometry, planetary remote sensing, orbital Doppler
-gravimetry, and 1,420.4058 MHz neutral hydrogen spectroscopy.
-
-Commands:
-    python blindfix.py selftest
-    python blindfix.py discover --freq-khz 11175 [--gps-only] [--genuine-kiwi] [--target lat,lon] [--max-stations 32]
-    python blindfix.py harvest --freq-khz 11175 --seconds 16 --out-dir cohort_dir [--gps-only] [--genuine-kiwi]
-    python blindfix.py inspect <cohort_dir_or_iq_or_uri> [--freq-mhz <MHz>] [--min-snr-db 6.0]
-    python blindfix.py correlate --cohort cohort_dir [--bandpass-hz LO HI] [--method {auto,caf,scot,fm,hbt}]
-    python blindfix.py array [--cohort cohort_dir | --delays d.json | --stations ... | --auto-global | --nodes ...]
-    python blindfix.py survey [--out survey.json | --leo-only --out pass.json | --out-dir dir --hours 24]
-    python blindfix.py locate [--survey-json survey.json | --lat <deg> --lon <deg> | --claimed-lat <deg> --claimed-lon <deg> | --tle cat.tle]
-    python blindfix.py origin <capture_or_iq_or_uri> --lat <deg> [--lon <deg>] [--no-pilot]
-    python blindfix.py sense [--mode {auto,bragg,flare,shock,tectonic,sprites,grid}] [--iq-file ... | --stations ... | --paths ...]
-    python blindfix.py hi [--lat <deg> --lon <deg> | --calibrate-ppm | --flipper-pilot --allow-tx | --save-ref out.npz | --diff on.npz off.npz]
-    python blindfix.py cosmography <archive.json>
-
-Self-contained single-file implementation requiring Python 3.10+ and numpy (scipy optional;
-pyserial optional when --allow-tx drives a Flipper Zero; accepts generic BLINDFIX_IQ_CMD
-receivers or rtl_sdr). Contains zero satellite almanacs, zero decoded packet bits, and zero
-embedded geographic, political, electrical-grid, or broadcast-allocation tables.
-"""
+"""blindfix: almanac-free and map-free RF geolocation, global WebSDR interferometry, passive Earth-system sensing, orbital Doppler gravimetry, 21 cm neutral-hydrogen spectroscopy, and planetary cosmography."""
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import concurrent.futures
 import contextlib
@@ -53,7 +32,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "2")
 
 import numpy as np
 
-# Universal physical and astronomical constants only -- zero geographic coordinates or regional maps
+# Physical, astronomical, and WGS84 constants
 HI_REST_HZ = 1_420_405_751.77
 C_MPS = 299_792_458.0
 C_KMS = 299_792.458
@@ -83,10 +62,11 @@ OOK650_HEADER = (
 
 
 # ---------------------------------------------------------------------------
-# Standalone hardware drivers (RTL-SDR + Flipper Zero USB CDC)
+# Hardware Drivers (RTL-SDR and Flipper Zero USB CDC)
 # ---------------------------------------------------------------------------
 
 def find_rtl_sdr() -> str:
+    """Locate the rtl_sdr executable from RTL_SDR, PATH, or standard user install directories."""
     env_bin = os.environ.get("RTL_SDR", "").strip()
     if env_bin and pathlib.Path(env_bin).is_file():
         return env_bin
@@ -103,6 +83,7 @@ def find_rtl_sdr() -> str:
 
 
 def make_raw_sub(pulses_us: list[int], freq_hz: int = 433_920_000) -> str:
+    """Format microsecond pulse durations into a Flipper Zero OOK650 RAW .sub payload."""
     lines = [OOK650_HEADER.format(freq=int(freq_hz)).rstrip("\n")]
     chunk: list[str] = []
     for v in pulses_us:
@@ -116,6 +97,7 @@ def make_raw_sub(pulses_us: list[int], freq_hz: int = 433_920_000) -> str:
 
 
 def find_flipper_port(explicit_port: str | None = None) -> str:
+    """Resolve the Flipper Zero USB CDC serial port from explicit argument, FLIPPER_PORT, or USB VID/PID."""
     if explicit_port:
         return explicit_port
     env_p = os.environ.get("FLIPPER_PORT", "").strip()
@@ -132,7 +114,7 @@ def find_flipper_port(explicit_port: str | None = None) -> str:
 
 
 class FlipperCLI:
-    """Minimal standalone Flipper Zero serial CLI session."""
+    """Standalone Flipper Zero USB CDC serial command-line session."""
 
     PROMPT = b">: "
     CHUNK = 512
@@ -241,7 +223,7 @@ class FlipperCLI:
 
 
 def load_iq_samples(iq_path: pathlib.Path, fmt: str = "") -> np.ndarray:
-    """Decode raw IQ or stereo WAV captures from any generic radio front end (cu8, cs8, cs16, cf32, wav)."""
+    """Decode raw complex IQ or stereo WAV captures across cu8, cs8, cs16, cf32, and wav formats."""
     fmt_c = fmt.strip().lower()
     if fmt_c == "wav" or iq_path.suffix.lower() == ".wav":
         with wave.open(str(iq_path), "rb") as wf:
@@ -275,6 +257,7 @@ def load_iq_samples(iq_path: pathlib.Path, fmt: str = "") -> np.ndarray:
 
 
 def capture_iq(freq_hz: int, rate_hz: int, gain_db: float, seconds: float, tag: str = "cap") -> tuple[np.ndarray, float]:
+    """Capture DC-centered complex IQ samples and start UTC timestamp via BLINDFIX_IQ_CMD or rtl_sdr."""
     trim_samp = 262_144 if rate_hz >= 1_000_000 else 32_768
     nsamp = int(round(rate_hz * seconds)) + trim_samp
     custom_cmd = os.environ.get("BLINDFIX_IQ_CMD", "").strip()
@@ -319,7 +302,7 @@ def capture_iq(freq_hz: int, rate_hz: int, gain_db: float, seconds: float, tag: 
 
 
 def measure_flipper_pilot_once(fz: FlipperCLI, sub_info: tuple[str, int, int]) -> dict:
-    """Measure Flipper harmonic transfer standard in L-band (e.g. 3 x 433.92 = 1,301.76 MHz or 4 x 315.00 = 1,260.00 MHz)."""
+    """Measure the Flipper Zero L-band harmonic pilot offset and signal-to-noise ratio."""
     sub_path, _, f_harm_hz = sub_info
     rtl = find_rtl_sdr()
     rate = 1_024_000
@@ -372,7 +355,7 @@ def measure_flipper_pilot_once(fz: FlipperCLI, sub_info: tuple[str, int, int]) -
 
 
 def _select_flipper_band(fz: FlipperCLI, sub_path: str) -> tuple[str, int, int]:
-    """Probe the attached Flipper Zero hardware for an unlocked sub-GHz band without geographic assumptions."""
+    """Probe the attached Flipper Zero hardware for an unlocked sub-GHz transmission band."""
     for f_fund, harm_k in [(433_920_000, 3), (315_000_000, 4), (868_350_000, 2), (915_000_000, 1)]:
         fz.write_text(sub_path, make_raw_sub([40000, -1000] * 18, freq_hz=f_fund))
         probe = fz.cmd(f"subghz tx_from_file {sub_path} 1 0", timeout=5.0)
@@ -382,6 +365,7 @@ def _select_flipper_band(fz: FlipperCLI, sub_path: str) -> tuple[str, int, int]:
 
 
 def with_pilot_session(allow_tx: bool, fixed_ppm: float | None, port: str | None, fn):
+    """Execute callback fn inside an optional Flipper Zero sub-GHz harmonic pilot session."""
     if allow_tx:
         sub_path = f"{FLIPPER_SCRATCH}/_bf_pilot.sub"
         with FlipperCLI(port=port) as fz:
@@ -395,10 +379,11 @@ def with_pilot_session(allow_tx: bool, fixed_ppm: float | None, port: str | None
 
 
 # ---------------------------------------------------------------------------
-# Numerical, Astronomical, Ionospheric, and Orbital Physics Core
+# Numerical, Astronomical, Ionospheric, and Orbital Core
 # ---------------------------------------------------------------------------
 
 def psd_welch(iq: np.ndarray, nfft: int = 1024) -> np.ndarray:
+    """Compute Hanning-windowed Welch power spectral density with an interpolated DC notch."""
     nseg = len(iq) // nfft
     win = np.hanning(nfft).astype(np.float32)
     p = (np.abs(np.fft.fftshift(np.fft.fft(iq[: nseg * nfft].reshape(nseg, nfft) * win, axis=1), axes=1)) ** 2).mean(axis=0).astype(np.float64)
@@ -408,6 +393,7 @@ def psd_welch(iq: np.ndarray, nfft: int = 1024) -> np.ndarray:
 
 
 def solve_nls(res_fn, x0_arr, lo_arr=-np.inf, hi_arr=np.inf, soft_scale: float = 0.0, max_nfev: int = 200):
+    """Solve box-constrained nonlinear least squares via Trust-Region Reflective or damped Levenberg-Marquardt."""
     lo_a = np.asarray(lo_arr, dtype=np.float64)
     hi_a = np.asarray(hi_arr, dtype=np.float64)
     x0_safe = np.clip(
@@ -487,6 +473,7 @@ def solve_nls(res_fn, x0_arr, lo_arr=-np.inf, hi_arr=np.inf, soft_scale: float =
 
 
 def local_earth_radius_m(lat_deg: float, alt_m: float = 0.0) -> float:
+    """Return WGS84 geocentric radius plus altitude in meters at geodetic latitude lat_deg."""
     b = WGS84_A * (1.0 - WGS84_F)
     lat_r = math.radians(lat_deg)
     r_ell = math.sqrt(
@@ -497,7 +484,7 @@ def local_earth_radius_m(lat_deg: float, alt_m: float = 0.0) -> float:
 
 
 def parabolic_peak_offset(y_m1: float, y_0: float, y_p1: float) -> float:
-    """Return sub-sample vertex offset in [-0.5, +0.5] of a 3-point parabola through (-1, y_m1), (0, y_0), (+1, y_p1)."""
+    """Return the sub-sample vertex offset in [-0.5, +0.5] of a three-point parabola."""
     denom = float(y_m1) - 2.0 * float(y_0) + float(y_p1)
     if abs(denom) <= 1e-12:
         return 0.0
@@ -505,7 +492,7 @@ def parabolic_peak_offset(y_m1: float, y_0: float, y_p1: float) -> float:
 
 
 def refined_subbin_delta(arr: np.ndarray, idx: int, log_domain: bool = False) -> float:
-    """Safe sub-sample parabolic offset around interior index idx (optionally in log-power space)."""
+    """Compute a bounded three-point parabolic sub-bin peak offset in linear or log-power space."""
     if not (0 < idx < len(arr) - 1):
         return 0.0
     if log_domain:
@@ -520,7 +507,7 @@ def refined_subbin_delta(arr: np.ndarray, idx: int, log_domain: bool = False) ->
 
 
 def decimate_power_envelope(iq: np.ndarray, fs_hz: float, target_fs_hz: float) -> tuple[np.ndarray, float]:
-    """Compute Z-normalized decimated |IQ|^2 power envelope near target_fs_hz."""
+    """Compute a Z-normalized decimated |IQ|^2 power envelope near target_fs_hz."""
     dec = max(1, int(round(float(fs_hz) / float(target_fs_hz))))
     fs_out = float(fs_hz) / float(dec)
     n_blk = len(iq) // dec
@@ -536,7 +523,7 @@ def kaiser_sinc_resample(
     t0_shift_s: float = 0.0,
     n_out: int | None = None,
 ) -> np.ndarray:
-    """16-tap Kaiser-windowed (beta=6.0) sinc fractional resampler and sub-sample UTC phase-center shifter."""
+    """Resample complex IQ and shift sub-sample UTC phase center with a 16-tap Kaiser-windowed sinc filter."""
     if len(iq) < 18:
         return np.asarray(iq, dtype=np.complex64).copy()
     dur_avail = (len(iq) - 9.0) / float(fs_in) - float(t0_shift_s)
@@ -556,14 +543,14 @@ def kaiser_sinc_resample(
 
 
 def unit_sphere_vec(lat_deg, lon_deg) -> np.ndarray:
-    """Convert spherical (lat_deg, lon_deg) scalars or arrays to Cartesian unit 3-vector(s)."""
+    """Convert spherical (lat_deg, lon_deg) scalars or arrays into unit Cartesian 3-vectors."""
     la, lo = np.radians(lat_deg), np.radians(lon_deg)
     ca = np.cos(la)
     return np.stack([ca * np.cos(lo), ca * np.sin(lo), np.sin(la)], axis=-1)
 
 
 def great_circle_azimuth_deg(lat1_deg, lon1_deg, lat2_deg, lon2_deg):
-    """Forward spherical bearing in [0, 360) degrees from (lat1, lon1) toward (lat2, lon2)."""
+    """Compute forward spherical azimuth in [0, 360) degrees from (lat1_deg, lon1_deg) to (lat2_deg, lon2_deg)."""
     p1, l1 = np.radians(lat1_deg), np.radians(lon1_deg)
     p2, l2 = np.radians(lat2_deg), np.radians(lon2_deg)
     dl = l2 - l1
@@ -572,7 +559,7 @@ def great_circle_azimuth_deg(lat1_deg, lon1_deg, lat2_deg, lon2_deg):
 
 
 def skywave_slant_path_km(d_gc_km, h_ion_km, n_hops: int = 1):
-    """Cancellation-free spherical multi-hop ionospheric group slant path (km) supporting scalar or per-path virtual height h_ion_km."""
+    """Compute spherical multi-hop ionospheric group slant path in kilometers for virtual height h_ion_km."""
     d_arr = np.asarray(d_gc_km, dtype=np.float64)
     re = MEAN_EARTH_R_KM
     hops = max(1, int(n_hops))
@@ -583,7 +570,7 @@ def skywave_slant_path_km(d_gc_km, h_ion_km, n_hops: int = 1):
 
 
 def _midpoint_twilight_state(la_e: float, lo_e: float, st_lats: np.ndarray, st_lons: np.ndarray, t_utc: float) -> tuple[np.ndarray, np.ndarray]:
-    """Compute exact spherical 1-hop midpoint solar zenith angles (deg) and smooth day-to-night weight w_night in [0, 1]."""
+    """Compute 1-hop midpoint solar zenith angles in degrees and smooth day-to-night transition weights."""
     u_e = unit_sphere_vec(float(la_e), float(lo_e))
     u_st = unit_sphere_vec(st_lats, st_lons)
     u_mid = u_st + u_e[None, :]
@@ -601,7 +588,7 @@ def _midpoint_twilight_state(la_e: float, lo_e: float, st_lats: np.ndarray, st_l
 
 
 def geodesic_distance_km(lat1_deg, lon1_deg, lat2_deg, lon2_deg):
-    """Spherical Haversine great-circle distance in km supporting both Python floats and NumPy broadcasting."""
+    """Compute spherical Haversine great-circle distance in kilometers for scalars or NumPy arrays."""
     p1, l1 = np.radians(lat1_deg), np.radians(lon1_deg)
     p2, l2 = np.radians(lat2_deg), np.radians(lon2_deg)
     hv = np.sin(0.5 * (p2 - p1)) ** 2 + np.cos(p1) * np.cos(p2) * (np.sin(0.5 * (l2 - l1)) ** 2)
@@ -612,7 +599,7 @@ def geodesic_distance_km(lat1_deg, lon1_deg, lat2_deg, lon2_deg):
 
 
 def great_circle_destination(lat0_deg: float, lon0_deg: float, dist_km, az_deg):
-    """Forward spherical great-circle destination (lat_deg, lon_deg) at distance dist_km and bearing az_deg."""
+    """Compute forward great-circle destination (lat_deg, lon_deg) from origin, distance, and azimuth."""
     phi0_r, lam0_r = math.radians(lat0_deg), math.radians(lon0_deg)
     alpha = np.asarray(dist_km, dtype=np.float64) / MEAN_EARTH_R_KM
     az_r = np.radians(az_deg)
@@ -626,7 +613,7 @@ def great_circle_destination(lat0_deg: float, lon0_deg: float, dist_km, az_deg):
 
 
 def j2000_solar_gmst(unix_ts):
-    """Low-precision J2000 solar ephemeris and GMST (radians) for scalar or array Unix timestamps."""
+    """Evaluate J2000 solar ephemeris and Greenwich Mean Sidereal Time in radians for Unix timestamps."""
     n_d = (np.asarray(unix_ts, dtype=np.float64) / 86400.0 + 2440587.5) - 2451545.0
     mean_l = np.radians((280.460 + 0.9856474 * n_d) % 360.0)
     mean_g = np.radians((357.528 + 0.9856003 * n_d) % 360.0)
@@ -640,13 +627,13 @@ def j2000_solar_gmst(unix_ts):
 
 
 def local_solar_hour_angle(unix_ts, lon_deg):
-    """Apparent local solar phase tau (0 at midnight, pi at solar noon) in radians."""
+    """Compute apparent local solar phase tau in radians (0 at midnight, pi at solar noon)."""
     gmst_r, ra_s, *_ = j2000_solar_gmst(unix_ts)
     return gmst_r + np.radians(lon_deg) - ra_s + math.pi
 
 
 def earth_heliocentric_velocity_mps(unix_ts) -> np.ndarray:
-    """Vectorized J2000 equatorial Earth heliocentric orbital velocity (m/s) from Keplerian solar ephemeris."""
+    """Compute vectorized J2000 equatorial Earth heliocentric orbital velocity in meters per second."""
     _, _, _, _, eps, g_rad, lam_sun = j2000_solar_gmst(unix_ts)
     v_mag = 29_780.0 * (1.0 + 0.0167 * np.cos(g_rad))
     lam_v = lam_sun - 0.5 * math.pi
@@ -654,6 +641,7 @@ def earth_heliocentric_velocity_mps(unix_ts) -> np.ndarray:
 
 
 def wgs84_ecef(lat_deg: float, lon_deg: float, alt_m: float = 0.0) -> np.ndarray:
+    """Convert WGS84 geodetic (lat_deg, lon_deg, alt_m) coordinates into ECEF meters."""
     lat, lon = math.radians(lat_deg), math.radians(lon_deg)
     n_c = WGS84_A / math.sqrt(1.0 - WGS84_E2 * math.sin(lat) ** 2)
     return np.array([
@@ -664,7 +652,7 @@ def wgs84_ecef(lat_deg: float, lon_deg: float, alt_m: float = 0.0) -> np.ndarray
 
 
 def spherical_segment_distance_km(u_pts: np.ndarray, u_tx: np.ndarray, u_rx: np.ndarray) -> np.ndarray:
-    """Exact spherical distance (km) from unit 3-vector(s) u_pts (shape (3,) or (3, N)) to minor great-circle arc u_tx -> u_rx."""
+    """Compute spherical distance in kilometers from unit 3-vectors u_pts to minor great-circle arc u_tx -> u_rx."""
     n_gc = np.cross(u_tx, u_rx)
     n_norm = float(np.linalg.norm(n_gc))
     if n_norm < 1e-9:
@@ -686,6 +674,7 @@ def spherical_segment_distance_km(u_pts: np.ndarray, u_tx: np.ndarray, u_rx: np.
 
 
 def _chapman_production(sin_el: np.ndarray, psi_oblique: float, r_p: float, tau_90: float) -> np.ndarray:
+    """Evaluate spherical grazing-incidence Chapman EUV photoionization production profile."""
     el_mid = np.degrees(np.arcsin(np.clip(sin_el, -1.0, 1.0))) + psi_oblique
     chi = np.radians(np.clip(90.0 - el_mid, 0.0, 135.0))
     cos_chi = np.cos(chi)
@@ -700,7 +689,7 @@ def _chapman_production(sin_el: np.ndarray, psi_oblique: float, r_p: float, tau_
 
 
 def chapman_muf_points(unix_ts: float, lats_deg: np.ndarray, lons_deg: np.ndarray) -> np.ndarray:
-    """Vectorized 1D spherical Chapman MUF integration across K arbitrary (lat_k, lon_k) station coordinates."""
+    """Integrate the 24-hour spherical Chapman MUF recurrence at K discrete (lat, lon) coordinates."""
     psi_oblique = math.degrees(math.acos((MEAN_EARTH_R_KM * math.cos(math.radians(12.0))) / (MEAN_EARTH_R_KM + F2_PEAK_KM))) - 12.0
     r_p = (MEAN_EARTH_R_KM + F2_PEAK_KM) / NEUTRAL_SCALE_H_KM
     tau_90 = math.exp(-(F2_PEAK_KM - THERMOSPHERE_EUV_KM) / NEUTRAL_SCALE_H_KM)
@@ -722,11 +711,7 @@ def chapman_muf_points(unix_ts: float, lats_deg: np.ndarray, lons_deg: np.ndarra
 
 
 def chapman_muf_grid(unix_ts: float, lats_deg: np.ndarray, lons_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Integrate the 24-hour spherical Chapman photoionization-recombination ODE across (lat, lon).
-
-    Uses an exact longitudinal Fourier multiplier when lons_deg forms a uniform 360-deg ring (38x speedup)
-    and falls back to the 57-step causal recurrence on partial longitude slices.
-    """
+    """Integrate the 24-hour spherical Chapman photoionization-recombination ODE across a (lat, lon) grid."""
     psi_oblique = math.degrees(math.acos((MEAN_EARTH_R_KM * math.cos(math.radians(12.0))) / (MEAN_EARTH_R_KM + F2_PEAK_KM))) - 12.0
     r_p = (MEAN_EARTH_R_KM + F2_PEAK_KM) / NEUTRAL_SCALE_H_KM
     tau_90 = math.exp(-(F2_PEAK_KM - THERMOSPHERE_EUV_KM) / NEUTRAL_SCALE_H_KM)
@@ -783,6 +768,7 @@ def chapman_muf_grid(unix_ts: float, lats_deg: np.ndarray, lons_deg: np.ndarray)
 
 
 def astro_zenith_and_lsr(utc_dt: datetime.datetime, lat_deg: float, lon_deg: float) -> dict:
+    """Compute zenith J2000 equatorial and Galactic coordinates, local sidereal time, and projected LSR velocity."""
     y, m = utc_dt.year, utc_dt.month
     d = utc_dt.day + (utc_dt.hour + utc_dt.minute / 60.0 + utc_dt.second / 3600.0) / 24.0
     if m <= 2:
@@ -831,6 +817,7 @@ def astro_zenith_and_lsr(utc_dt: datetime.datetime, lat_deg: float, lon_deg: flo
 
 
 def interpolate_pilot_ppm(t_query: np.ndarray, pilots: list[dict]) -> np.ndarray:
+    """Interpolate oscillator ppm drift across pilot measurements with an exponential thermal-relaxation curve."""
     good = [p for p in pilots if float(p.get("snr_db", 40.0)) >= 20.0] or pilots
     med_p = float(np.median([float(p["ppm"]) for p in good]))
     good = [p for p in good if abs(float(p["ppm"]) - med_p) <= 1.5] or good
@@ -850,7 +837,7 @@ def interpolate_pilot_ppm(t_query: np.ndarray, pilots: list[dict]) -> np.ndarray
 
 
 def extract_lband_bursts(iq: np.ndarray, t_start: float, f_lo_hz: int, rate_hz: int) -> list[dict]:
-    """Matched-filter burst + CW-preamble + z^4 carrier frequency extractor (zero packet bits decoded)."""
+    """Extract L-band TDMA burst timestamps and sub-Hz CW-preamble or fourth-power carrier frequencies."""
     nfft_c = 512
     nstep = len(iq) // nfft_c
     win_c = np.hanning(nfft_c).astype(np.float32)
@@ -951,7 +938,7 @@ def extract_lband_bursts(iq: np.ndarray, t_start: float, f_lo_hz: int, rate_hz: 
 
 
 def extract_vhf_uhf_leo_bursts(iq: np.ndarray, t_start: float, f_lo_hz: int, rate_hz: int) -> list[dict]:
-    """Slope-free sub-Hz VHF/UHF (137/400/436 MHz) LEO Doppler extractor with R820T2 conjugate-image spur veto (zero bits decoded)."""
+    """Extract sub-Hz VHF/UHF LEO Doppler tracks via narrowband FFT peaks and sub-band Costas carrier recovery."""
     z = np.asarray(iq, dtype=np.complex64)
     z = z - np.mean(z)
     fs = float(rate_hz)
@@ -961,7 +948,7 @@ def extract_vhf_uhf_leo_bursts(iq: np.ndarray, t_start: float, f_lo_hz: int, rat
     min_neg_rate = -max(2.2, 26.0 * f_scale)
     raw_dets: list[tuple[float, float, float]] = []
 
-    # 1) Direct narrowband 0.5s Hanning FFT peak detector (62.5 Hz bins) with conjugate-mirror (-f_bb) internal PLL spur veto
+    # Narrowband 0.5 s Hanning FFT peak detector (62.5 Hz bins) with conjugate-mirror spur veto
     ch = int(round(0.5 * fs))
     nfft = 32768
     if len(z) >= 4 * ch and ch >= nfft:
@@ -1000,7 +987,7 @@ def extract_vhf_uhf_leo_bursts(iq: np.ndarray, t_start: float, f_lo_hz: int, rat
                     continue
                 if not (p[b_abs] >= p[b_abs - 1] and p[b_abs] >= p[b_abs + 1]):
                     continue
-                # Veto symmetric R820T2/ADC fractional-N synthesizer spurs appearing simultaneously at +f_bb and -f_bb
+                # Veto symmetric fractional-N synthesizer spurs appearing simultaneously at +f_bb and -f_bb
                 b_mir = nfft - b_abs
                 if 24 <= b_mir < nfft - 24 and abs(b_mir - b_abs) >= 16:
                     mir_pk = float(np.max(p[b_mir - 16 : b_mir + 17]))
@@ -1011,7 +998,7 @@ def extract_vhf_uhf_leo_bursts(iq: np.ndarray, t_start: float, f_lo_hz: int, rat
                 raw_dets.append((t_f, float(f_grid[b_abs]) + dlt * df_b, 10.0 * math.log10(float(rat[il]) + 1e-18)))
                 taken_b.append(b_abs)
 
-    # 2) Alias-free FFT sub-band Costas z^2/z^4 suppressed-carrier recovery (catches ORBCOMM SD-QPSK & BPSK with zero boxcar aliasing)
+    # Alias-free FFT sub-band Costas z^2/z^4 suppressed-carrier recovery for BPSK and pi/4-DQPSK downlinks
     n_1s_full = int(round(fs))
     nfr_full = len(z) // n_1s_full
     if nfr_full >= 4:
@@ -1041,7 +1028,7 @@ def extract_vhf_uhf_leo_bursts(iq: np.ndarray, t_start: float, f_lo_hz: int, rat
             if len(sel_chs) >= 10:
                 break
         if sel_chs:
-            nb_sub = 16384  # Exact 16,384 Hz sub-band slice per 1.0s FFT (df = 1.0 Hz, zero out-of-band aliasing)
+            nb_sub = 16384  # 16,384 Hz sub-band slice per 1.0 s FFT (1.0 Hz bin spacing)
             fs_d = float(nb_sub)
             n_sub = nb_sub // 4
             win_sub = np.hanning(n_sub).astype(np.float64)
@@ -1154,7 +1141,7 @@ def extract_vhf_uhf_leo_bursts(iq: np.ndarray, t_start: float, f_lo_hz: int, rat
 
 
 def extract_leo_bursts_anyband(iq: np.ndarray, t_start: float, f_lo_hz: int, rate_hz: int) -> list[dict]:
-    """Band-adaptive LEO Doppler burst/carrier extractor across VHF (137 MHz), UHF (400/436 MHz), and L-band (1.6 GHz)."""
+    """Dispatch LEO Doppler burst extraction across VHF, UHF, and L-band center frequencies."""
     if int(f_lo_hz) >= 900_000_000:
         return extract_lband_bursts(iq, t_start, f_lo_hz, rate_hz)
     return extract_vhf_uhf_leo_bursts(iq, t_start, f_lo_hz, rate_hz)
@@ -1179,7 +1166,7 @@ def oblate_rotating_doppler(
     df0_hz: float = 0.0,
     ecc_frozen: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Universal oblate-planet first-order secular J2 + frozen-eccentricity rotating-observer Doppler model."""
+    """Evaluate first-order secular-J2 and frozen-eccentricity oblate-planet Doppler shift for a rotating observer."""
     lat = math.radians(lat_deg)
     n_curv = r_eq_m / math.sqrt(max(0.2, 1.0 - e2_surf * (math.sin(lat) ** 2)))
     r_xy = (n_curv + alt_m) * math.cos(lat)
@@ -1242,6 +1229,7 @@ def eci_rotating_doppler(
     gm_val: float = GM_EARTH,
     ecc_frozen: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate Earth-orbit secular-J2 and frozen-eccentricity Doppler shift for a rotating WGS84 observer."""
     return oblate_rotating_doppler(
         t, u0, raan, WGS84_A, WGS84_A + h_km * 1000.0, f_ref, lat_deg, inc_deg,
         OMEGA_EARTH, WGS84_J2, WGS84_E2, gm_val=gm_val, alt_m=alt_m, df0_hz=df0_hz, ecc_frozen=ecc_frozen,
@@ -1249,7 +1237,7 @@ def eci_rotating_doppler(
 
 
 def j2_secular_rates(h_km: float, inc_deg: float, gm_val: float = GM_EARTH) -> tuple[float, float, float, float, float]:
-    """Return (a_m, n_bar, gam, om_u, raan_dot) for an Earth orbit at altitude h_km and inclination inc_deg."""
+    """Return semi-major axis, mean motion, J2 factor, argument-of-latitude rate, and RAAN precession rate."""
     a_m = WGS84_A + h_km * 1000.0
     n_bar = math.sqrt(gm_val / (a_m ** 3))
     ci = math.cos(math.radians(inc_deg))
@@ -1260,7 +1248,7 @@ def j2_secular_rates(h_km: float, inc_deg: float, gm_val: float = GM_EARTH) -> t
 
 
 def orbital_tangent_seed(lat_deg: float, inc_deg: float, branch: int = 0, clamp: float = 0.96) -> tuple[float, float]:
-    """Spherical-triangle ascending (branch=0) or descending (branch=1) node seed (raan_rel, u_tca)."""
+    """Compute spherical-triangle ascending or descending orbital node seeds (raan_rel, u_tca) at lat_deg."""
     lr, ir = math.radians(lat_deg), math.radians(inc_deg)
     t_inc = math.tan(ir)
     lam = math.asin(float(np.clip(math.tan(lr) / t_inc if abs(t_inc) > 0.1 else 0.0, -clamp, clamp)))
@@ -1281,7 +1269,7 @@ def spherical_shell_doppler(
     df1_hz_s: float = 0.0,
     t_mid: float = 0.0,
 ) -> np.ndarray:
-    """Closed-form non-rotating spherical-shell Keplerian Doppler curve for fast initial pass seeding."""
+    """Evaluate closed-form non-rotating spherical-shell Keplerian Doppler shift for initial pass seeding."""
     ro = r_earth_m + h_km * 1000.0
     om = math.sqrt(GM_EARTH / (ro ** 3))
     dt = t_rel - t_tca
@@ -1302,7 +1290,7 @@ def extract_iq_carrier_track(
     min_snr_db: float = 8.0,
     zero_dc_halfwidth: int = 3,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Slice raw complex IQ into uniform frames and extract sub-bin log-parabolic dominant carrier frequencies."""
+    """Slice complex IQ into uniform frames and extract sub-bin log-parabolic dominant carrier frequencies."""
     ch = max(min(len(iq), nfft), int(round(step_s * rate_hz)))
     if ch < 64 or len(iq) < ch:
         return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
@@ -1329,9 +1317,7 @@ def extract_iq_carrier_track(
 
 
 def _normalize_burst_channels(bursts: list[dict], pilots: list[dict] | None) -> tuple[list[tuple[int, float, float, float, float]], float]:
-    """Fold multi-channel FDMA bursts onto a single reference carrier via 2D kinematic graph segmentation
-    and Huber-quintic RANSAC multiplicative Doppler ratio estimation (zero hardcoded frequencies or steps).
-    """
+    """Fold multi-channel FDMA bursts onto a single reference carrier via kinematic graph segmentation and Huber-RANSAC Doppler ratios."""
     t_all = np.array([float(b["t"]) for b in bursts], dtype=np.float64)
     if pilots and "f_raw_hz" in bursts[0]:
         ppm_all = interpolate_pilot_ppm(t_all, pilots)
@@ -1441,6 +1427,7 @@ def fit_tracks_and_invert_orbit(
     pilots: list[dict] | None = None,
     ignore_pilots: bool = False,
 ) -> dict:
+    """Segment multi-channel bursts and invert single-pass orbital branch, altitude, and planetary GM."""
     if not bursts:
         return {"tracks": []}
     eff_pilots = None if ignore_pilots else pilots
@@ -1572,6 +1559,7 @@ def fit_tracks_and_invert_orbit(
 
 
 def _extract_dominant_track_from_file(json_path: str, ignore_pilots: bool = False) -> tuple[np.ndarray, np.ndarray, float, bool]:
+    """Extract the primary outlier-gated Keplerian Doppler track and pilot flag from a pass JSON file."""
     d = json.loads(pathlib.Path(json_path).read_text(encoding="utf-8"))
     arc = d.get("leo_arc") or d
     raw_pilots = arc.get("pilots") or []
@@ -1608,7 +1596,7 @@ def _extract_dominant_track_from_file(json_path: str, ignore_pilots: bool = Fals
     if len(ts_in) >= 8 and float(ts_in[-1] - ts_in[0]) >= 20.0 and float(fs_in[-1] - fs_in[0]) <= -max(65.0, 800.0 * f_sc_tr):
         return ts_in, fs_in, f_ref, has_live_pilot
 
-    # On VHF/UHF (< 900 MHz), multiple satellites often transmit simultaneously on separate narrowband channels without FDMA hopping
+    # Separate simultaneous narrowband VHF/UHF (< 900 MHz) channels before spherical-shell Doppler gating
     if f_ref < 900_000_000.0 and len(bursts) >= 8:
         t_raw = np.array([float(b["t"]) for b in bursts], dtype=np.float64)
         f_raw = np.array([float(b.get("f_corr_hz", b["f_raw_hz"])) for b in bursts], dtype=np.float64)
@@ -1652,6 +1640,7 @@ def _extract_dominant_track_from_file(json_path: str, ignore_pilots: bool = Fals
 
 
 def _extract_iono_epochs_from_file(json_path: str) -> list[dict]:
+    """Load ionospheric sky-survey epoch records from a campaign or snapshot JSON file."""
     d = json.loads(pathlib.Path(json_path).read_text(encoding="utf-8"))
     epochs = []
     if isinstance(d.get("ionosphere_epochs"), list):
@@ -1663,19 +1652,20 @@ def _extract_iono_epochs_from_file(json_path: str) -> list[dict]:
 
 
 def _extract_hi_epochs_from_file(json_path: str) -> list[dict]:
+    """Load 21 cm neutral-hydrogen line centroid records from a survey JSON file."""
     d = json.loads(pathlib.Path(json_path).read_text(encoding="utf-8"))
     return list(d.get("hi_21cm_epochs", [])) if isinstance(d.get("hi_21cm_epochs"), list) else []
 
 
 def _hi_rolling_median_1d(arr: np.ndarray, half_w: int = 7) -> np.ndarray:
-    """Pure-NumPy symmetric 1D running median filter."""
+    """Apply a symmetric 1D running median filter with edge padding."""
     pad = np.pad(arr, half_w, mode="edge")
     win = np.lib.stride_tricks.sliding_window_view(pad, 2 * half_w + 1)
     return np.median(win, axis=1)
 
 
 def _hi_excise_rf_spurs(profs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Subtract static per-bin RF baseline and mask static comb teeth and intermittent narrowband spurs."""
+    """Subtract static per-bin RF baselines and mask static comb teeth and intermittent narrowband spurs."""
     n_ep, n_bins = profs.shape
     med = np.median(profs, axis=0)
     std = np.std(profs, axis=0)
@@ -1695,7 +1685,7 @@ def _hi_excise_rf_spurs(profs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.n
 
 
 def _extract_sidereal_hi_epochs_from_stack(stack_path: pathlib.Path) -> tuple[list[dict], dict]:
-    """Multi-day sidereal-slot co-addition of hi_21cm_stack.npz with static-comb and intermittent-spur excision."""
+    """Co-add multi-day 21 cm spectral stacks by sidereal slot with static-comb and spur excision."""
     cand_paths = [stack_path, stack_path.with_suffix(stack_path.suffix + ".bak")]
     utc = gmst = profs = f_edges = None
     for cp in cand_paths:
@@ -1804,7 +1794,7 @@ def _extract_sidereal_hi_epochs_from_stack(stack_path: pathlib.Path) -> tuple[li
 
 
 def gaussian_kurtosis_floor_db(iq: np.ndarray, nfft: int = 1024, sk_max: float = 0.20) -> tuple[float, int]:
-    """Estimate natural circularly-symmetric Gaussian sky/thermal floor (dB) by excising non-Gaussian CW and impulsive RFI bins."""
+    """Estimate circularly symmetric Gaussian noise floor in dB after excising non-Gaussian Spectral-Kurtosis bins."""
     z = np.asarray(iq, dtype=np.complex64)
     z = z - np.mean(z)
     step = nfft // 2
@@ -1830,7 +1820,7 @@ def gaussian_kurtosis_floor_db(iq: np.ndarray, nfft: int = 1024, sk_max: float =
 
 
 def extract_sferic_tweek_epoch(iq: np.ndarray, fs_hz: float, f_center_hz: float = 5500.0) -> dict | None:
-    """Measure natural lightning sferic waveguide cutoff fc1_hz = c/(2h) via median-whitened post-stroke dispersion."""
+    """Estimate VLF lightning sferic waveguide cutoff frequency fc1 = c / (2h) from post-stroke dispersion."""
     z = np.asarray(iq, dtype=np.complex128) - np.mean(iq)
     nfft = max(64, 1 << int(round(math.log2(max(64.0, 0.0106 * fs_hz)))))
     step = max(8, int(round(0.0020 * fs_hz)))
@@ -1876,7 +1866,7 @@ def extract_sferic_tweek_epoch(iq: np.ndarray, fs_hz: float, f_center_hz: float 
 
 
 def _detect_arithmetic_comb_indices(freqs_hz: list[float], tol_hz: float = 38.0) -> set[int]:
-    """Identify indices of narrowband lines lying on a >=3-carrier non-broadcast arithmetic switching comb (11-260 kHz)."""
+    """Identify narrowband carrier indices belonging to an arithmetic switching-supply harmonic comb."""
     n = len(freqs_hz)
     if n < 3:
         return set()
@@ -1909,7 +1899,7 @@ def extract_coherent_narrowband_carriers(
     max_carriers: int = 6,
     reject_combs: bool = False,
 ) -> list[dict]:
-    """Full-aperture Hanning FFT narrowband carrier extractor achieving sub-Hz coherent processing gain indoors."""
+    """Extract sub-Hz narrowband carriers and local oscillator reference lines from a full-aperture Hanning FFT."""
     z = np.asarray(iq, dtype=np.complex128) - np.mean(iq)
     n = len(z)
     if n < 4096:
@@ -1953,7 +1943,7 @@ def extract_coherent_narrowband_carriers(
 
 
 def extract_vacant_fm_meteor_bursts(iq: np.ndarray, fs_hz: float) -> tuple[int, list[float]]:
-    """Detect over-the-horizon VHF FM meteor pings in locally vacant channels and fit underdense ambipolar decay tau (ms)."""
+    """Detect over-the-horizon VHF FM meteor pings on vacant channels and fit underdense ambipolar decay constants."""
     z = np.asarray(iq, dtype=np.complex64) - np.mean(iq)
     dt_frame = 0.025
     chunk = max(256, int(round(dt_frame * fs_hz)))
@@ -2009,6 +1999,7 @@ def extract_vacant_fm_meteor_bursts(iq: np.ndarray, fs_hz: float) -> tuple[int, 
 
 
 def _tle_ecef(l1: str, l2: str, unix_times: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Propagate a two-line element set with secular J2 precession into WGS84 ECEF position and velocity."""
     j2 = WGS84_J2
     ep_yr = int(l1[18:20])
     yr = 2000 + ep_yr if ep_yr < 57 else 1900 + ep_yr
@@ -2049,7 +2040,7 @@ def _tle_ecef(l1: str, l2: str, unix_times: np.ndarray) -> tuple[np.ndarray, np.
 
 
 # ---------------------------------------------------------------------------
-# Subcommand Implementations
+# Subcommand Engines and Estimators
 # ---------------------------------------------------------------------------
 
 def capture_folded_hi_spectrum(
@@ -2062,7 +2053,7 @@ def capture_folded_hi_spectrum(
     guard_hz: float,
     tag_prefix: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
-    """Symmetric dual-LO frequency-switched 21 cm capture, robust polynomial baseline removal, and folding."""
+    """Capture a symmetric dual-LO frequency-switched 21 cm spectrum with polynomial baseline removal and folding."""
     rate = 2_400_000
     hop_hz = int(round(throw_khz * 500.0))
     f_lo_a, f_lo_b = f_center_hz - hop_hz, f_center_hz + hop_hz
@@ -2094,7 +2085,7 @@ def capture_folded_hi_spectrum(
 
 
 def solve_hi(args: argparse.Namespace) -> dict:
-    """Unified 1,420.4058 MHz 21 cm neutral-hydrogen spectrometer & oscillator ppm calibrator."""
+    """Run 1,420.4058 MHz 21 cm neutral-hydrogen spectroscopy and oscillator ppm calibration."""
     if getattr(args, "flipper_pilot", False):
         if not getattr(args, "allow_tx", False):
             raise SystemExit("Flipper harmonic pilot transmits on an unlocked sub-GHz band and requires --allow-tx")
@@ -2192,7 +2183,7 @@ def solve_hi(args: argparse.Namespace) -> dict:
 
 
 def prewarm_receiver(freq_hz: int, rate_hz: int, gain_db: float, seconds: float) -> None:
-    """Hold the receiver active before crystal-free Doppler captures so local-oscillator silicon reaches thermal equilibrium."""
+    """Operate the receiver continuously before crystal-free Doppler captures to stabilize oscillator temperature."""
     rem = float(seconds)
     idx = 0
     while rem > 0.2:
@@ -2215,7 +2206,7 @@ def capture_leo_pass_segments(
     initial_bursts: list[dict] | None = None,
     tag_prefix: str = "leo",
 ) -> tuple[list[dict], list[dict]]:
-    """Shared segmented L-band LEO burst + optional Flipper pilot capture loop."""
+    """Capture segmented LEO Doppler pass bursts alongside optional Flipper Zero harmonic pilot measurements."""
     ppm_in = 0.0 if fixed_ppm is None else float(fixed_ppm)
 
     def _run_seg(fz, sub):
@@ -2244,7 +2235,7 @@ def capture_leo_pass_segments(
 
 
 def solve_tle_locate(pass1: str, pass2: str, tle_path: str) -> dict:
-    """Two-pass whole-Earth Doppler geolocation against an offline TLE catalog."""
+    """Solve two-pass whole-Earth Doppler geolocation against an offline TLE catalog."""
     tle_lines = [ln.strip() for ln in pathlib.Path(tle_path).read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
     sats = [(tle_lines[i], tle_lines[i + 1], tle_lines[i + 2]) for i in range(0, len(tle_lines) - 2, 3) if tle_lines[i + 1].startswith("1 ")]
     t1, f1, f_ref1, _ = _extract_dominant_track_from_file(pass1)
@@ -2301,10 +2292,10 @@ def solve_tle_locate(pass1: str, pass2: str, tle_path: str) -> dict:
 
 
 def _measure_multiband_diurnal_addons(include_satellites: bool = True, natural_only: bool = False) -> dict:
-    """Sample geographic-data-free higher-frequency diurnal, meteoric, sidereal, and optional orbital channels."""
+    """Measure Galactic synchrotron, VHF meteor scatter, sun-synchronous sentry, and 1,090 MHz diurnal channels."""
     out: dict = {}
 
-    # 0) Symmetric A-B-B-A Dicke-bracketed ITU radio-astronomy synchrotron ladder FIRST (before long L-band self-heating)
+    # Symmetric A-B-B-A Dicke Galactic synchrotron continuum ladder sampled prior to L-band sweeps
     gd: dict = {}
     fl_446_pair: list[float] = []
     ng_446_pair: list[int] = []
@@ -2338,7 +2329,7 @@ def _measure_multiband_diurnal_addons(include_satellites: bool = True, natural_o
     gd["diff_408_db"] = round(gd["fl_408_db"] - gd["fl_446_db"], 3)
     out["galactic_dicke"] = gd
 
-    # 1) Opportunistic VHF meteor-scatter & passive LO crystal deskew channels (skipped under --natural-only)
+    # Opportunistic VHF meteor-scatter and passive LO reference channels (skipped under --natural-only)
     if not natural_only:
         time.sleep(0.15)
         iq50, _ = capture_iq(50_300_000, 2_048_000, 40.2, 2.4, "m50")
@@ -2382,7 +2373,7 @@ def _measure_multiband_diurnal_addons(include_satellites: bool = True, natural_o
         if lo_refs:
             out["local_lo_refs"] = lo_refs
 
-    # 2) Optional dual-shell sun-synchronous moving-Doppler & closed-loop S-curve capture (137.500 MHz VHF + 436.750 MHz UHF)
+    # Dual-shell sun-synchronous moving-Doppler sentry and S-curve tracking (137.5 MHz and 436.75 MHz)
     def _scan_sso_band(
         f_center_hz: int,
         gain_db: float,
@@ -2422,7 +2413,7 @@ def _measure_multiband_diurnal_addons(include_satellites: bool = True, natural_o
                 continue
             if not (snr_mat_b[0, sb] >= snr_mat_b[0, sb - 2] and snr_mat_b[0, sb] >= snr_mat_b[0, sb + 2]):
                 continue
-            # Veto symmetric R820T2/ADC fractional-N mirror spurs at nfft_b - sb
+            # Veto symmetric fractional-N mirror spurs at conjugate bin nfft_b - sb
             sb_mir = nfft_b - int(sb)
             if 16 <= sb_mir < nfft_b - 16 and abs(sb_mir - int(sb)) >= 12 and float(np.max(snr_mat_b[0, sb_mir - 3 : sb_mir + 4])) >= 7.5:
                 continue
@@ -2494,7 +2485,7 @@ def _measure_multiband_diurnal_addons(include_satellites: bool = True, natural_o
         out["vhf_sso_137m"] = _scan_sso_band(137_500_000, 25.4, 9600, -42.0, -5.5, 20, 25, -120.0, "s137")
         out["uhf_sso_436m"] = _scan_sso_band(436_750_000, 28.0, 13600, -150.0, -28.0, 26, 20, -320.0, "s436")
 
-    # 3) Optional 1,090.000 MHz secondary radar: 32s sub-window occupancy + Wick 4th-order cumulant (skipped under --natural-only)
+    # 1,090 MHz secondary-radar occupancy and fourth-order cumulant (skipped under --natural-only)
     if not natural_only:
         hits_per_win: list[int] = []
         active_1s_total = 0
@@ -2549,7 +2540,7 @@ def _measure_hf_skywave_epoch(
     include_satellites: bool = True,
     natural_only: bool = False,
 ) -> dict:
-    """Sample a 6-point 26.5-35.5 MHz upper-HF continuum, natural cosmic riometer floor, and coherent skywave carriers."""
+    """Measure the 26.5-35.5 MHz upper-HF continuum, cosmic riometer floor, and coherent skywave carriers."""
     t_utc = time.time()
     hf_pts = []
     sky_carriers: list[dict] = []
@@ -2562,7 +2553,7 @@ def _measure_hf_skywave_epoch(
         dwell_s = 1.8 if (not natural_only and fm in (26.5, 27.185, 28.4)) else 1.2
         iq, _ = capture_iq(int(round(fm * 1e6)), 2_048_000, 49.6, dwell_s, "hf")
         g_fl, g_nb = gaussian_kurtosis_floor_db(iq, nfft=1024, sk_max=0.20)
-        # Zero-overhead broadband Type III solar coronal transient monitor (20 ms median-across-bins frames)
+        # Broadband solar Type III transient monitor across 20 ms median-floor frames
         t3_ex_db = 0.0
         n_fr_t3 = len(iq) // 40960
         if n_fr_t3 >= 12:
@@ -2618,7 +2609,7 @@ def _measure_hf_skywave_epoch(
 
 
 def _project_pass_nuisance(tk: np.ndarray, diff: np.ndarray, project_drift: bool, f_ref: float = 1_626_250_000.0) -> np.ndarray:
-    """Analytically project out carrier offset and (in crystal-free mode) ppm-scaled LO thermal drift."""
+    """Project out mean carrier offset and crystal-free local-oscillator thermal drift from pass residuals."""
     f_sc = 1.0 if abs(float(f_ref) - 1_626_250_000.0) <= 60_000_000.0 else max(0.05, float(f_ref) / 1_626_250_000.0)
     df0_opt = float(np.clip(-np.mean(diff), -120000.0, 120000.0))
     res = diff + df0_opt
@@ -2635,7 +2626,7 @@ def _project_pass_nuisance(tk: np.ndarray, diff: np.ndarray, project_drift: bool
 
 
 def _galactic_synchrotron_sky_map(lats_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Compute expected upper-hemisphere Galactic synchrotron sky curve T_ant(lat, lst) over 320 Fibonacci-sphere pointings."""
+    """Compute upper-hemisphere Galactic synchrotron antenna temperature curves over a 320-point Fibonacci sphere."""
     n_sky = 320
     idx_s = np.arange(n_sky, dtype=np.float64)
     phi_fib = math.pi * (3.0 - math.sqrt(5.0))
@@ -2686,16 +2677,7 @@ def closed_form_coldstart_seed(
     project_drift: bool = False,
     pearl_candidates: list[int] | None = None,
 ) -> dict:
-    """Exact 3D Euclidean Chord, Spin-Axis Cross-Product, and Spherical Navigational Triangle closed-form solver.
-
-    In the orbital frame where pass 0 closest approach lies along +x and the orbit normal is +z,
-    each pass k defines the observer unit vector q_k = (cos(s_k*psi_k)*cos(du_k), cos(s_k*psi_k)*sin(du_k), sin(s_k*psi_k))
-    with du_k = omega_orb*(t_k - t_0) - 2*pi*m_k/N. Rigid eastward station rotation around Earth's spin axis z_spin
-    at constant latitude phi enforces two exact non-perturbative invariants for all inclinations 0..180 deg:
-        1) Equal-latitude chords: ||q_j - q_i|| / (2*sin(0.5*Omega_E*(t_j - t_i))) = cos(phi)
-        2) Spin-axis cross product: z_spin = ((q_1 - q_0) x (q_2 - q_0)) / ||...||,  (z_spin . q_0)^2 + cos^2(phi) = 1,
-           cos(i) = z_spin_z
-    """
+    """Compute closed-form 3D Euclidean chord, spin-axis cross-product, and diurnal MUF crossing seeds from coplanar passes."""
     r_e = MEAN_EARTH_R_KM * 1000.0
     fr_med_cf = float(np.median([x[2] for x in rp])) if rp else 1_626_250_000.0
     f_sc_cf = 1.0 if abs(fr_med_cf - 1_626_250_000.0) <= 60_000_000.0 else max(0.05, fr_med_cf / 1_626_250_000.0)
@@ -2857,7 +2839,7 @@ def closed_form_coldstart_seed(
 
 
 def clean_monotone_hf_bands(ep: dict) -> list[tuple[float, float]]:
-    """Extract PLL-locked, passband-calibrated, monotone-enforced HF band excess profile (f_mhz, excess_db)."""
+    """Extract PLL-locked, passband-calibrated, monotone-enforced HF band excess profiles (f_mhz, excess_db)."""
     raw_b = ep.get("bands") or ep.get("hf_profile") or []
     triples = []
     for b in raw_b:
@@ -2898,7 +2880,7 @@ def clean_monotone_hf_bands(ep: dict) -> list[tuple[float, float]]:
 
 
 def circular_utc_voronoi_slots(rows: list[tuple[float, float, float]], slot_hours: float = 2.0) -> tuple[np.ndarray, np.ndarray]:
-    """Bin (t_utc, value, exposure_weight) into equal-weight circular UTC Voronoi phase cells on S^1."""
+    """Bin timestamped observations into weighted circular UTC Voronoi phase slots across the 24-hour cycle."""
     if not rows:
         return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
     t_day0 = math.floor(float(np.median([r[0] for r in rows])) / 86400.0) * 86400.0
@@ -2925,7 +2907,7 @@ def varpro_template_ll(
     weights: np.ndarray | None = None,
     min_sig2: float = 0.06,
 ) -> np.ndarray:
-    """Non-negative Variable Projection log-likelihood of 1D series y_vec against template columns g_mat."""
+    """Evaluate non-negative Variable Projection log-likelihood of a 1D series against template columns."""
     w = np.ones_like(y_vec) if weights is None else np.asarray(weights, dtype=np.float64)
     w = w / np.mean(w)
     y_mean = float(np.sum(w * y_vec) / np.sum(w))
@@ -2949,7 +2931,7 @@ def invert_sso_scurve_arc(
     check_prograde: bool = True,
     project_drift: bool = False,
 ) -> tuple[bool, float, float, float, float]:
-    """Invert a 137.5 MHz or 436.75 MHz Doppler S-curve and gate on secular J2 sun-synchronicity resonance."""
+    """Invert a 137.5 MHz or 436.75 MHz Doppler S-curve and test secular J2 sun-synchronous resonance."""
     t_r0 = ta_s - ta_s[0]
     fr_s = round(float(np.median(fa_s)), -2)
     h_init, h_lo, h_hi = (825.0, 700.0, 920.0) if band_tag == "137m" else (535.0, 450.0, 680.0)
@@ -2995,7 +2977,7 @@ def invert_sso_scurve_arc(
 
 
 def _make_chapman_grid_provider(lats: np.ndarray, lons: np.ndarray):
-    """Streaming O(1)-memory float32 Chapman grid provider with exact sub-cell daily longitude ring shifting."""
+    """Build a streaming float32 Chapman MUF grid provider with sub-cell longitudinal ring shifting."""
     n_lon = len(lons)
     is_ring = False
     if n_lon >= 180:
@@ -3033,7 +3015,7 @@ def _make_chapman_grid_provider(lats: np.ndarray, lons: np.ndarray):
 
 
 def _prepare_chapman_clusters(iono_epochs: list[dict], lats: np.ndarray | None = None, lons: np.ndarray | None = None) -> tuple[list[tuple[float, float | None, list]], float | None, bool, float]:
-    """Group skywave epochs into 90-min clusters with O(N) lightweight metadata (zero cached 2D grids)."""
+    """Group skywave epochs into 90-minute clusters with diurnal slope and band-opening metadata."""
     def _active_hf_mean(ep: dict) -> float:
         vb = clean_monotone_hf_bands(ep)
         return float(np.mean([ex for _, ex in vb])) if vb else 0.0
@@ -3083,7 +3065,7 @@ def _score_chapman_scales(
     s_cands: list[float],
     use_jac_prior: bool,
 ) -> list[np.ndarray]:
-    """Stream spherical Chapman cutoff and diurnal slope log-likelihoods across all solar scales in O(1) RAM."""
+    """Accumulate spherical Chapman MUF cutoff and diurnal slope log-likelihood grids across solar scale factors."""
     shape_2d = (len(lats), len(lons))
     ll_list = [np.zeros(shape_2d, dtype=np.float64) for _ in s_cands]
     get_grid = _make_chapman_grid_provider(lats, lons)
@@ -3132,7 +3114,7 @@ def _score_chapman_scales(
 
 
 def _sso_ltan_log_prior(ltan_rad: np.ndarray, band_tag: str, sharp: bool = False) -> np.ndarray:
-    """Zero-mean bimodal Sun-Synchronous LTAN log-likelihood for 137.5 MHz or 436.75 MHz shells."""
+    """Evaluate bimodal sun-synchronous local-time-of-ascending-node log-prior for 137.5 MHz or 436.75 MHz shells."""
     if band_tag == "137m":
         k1, k2, w1 = (8.0, 5.0, 0.80) if sharp else (5.0, 3.5, 0.75)
         ll = np.log(w1 * np.exp(k1 * np.cos(ltan_rad - (20.75 / 12.0) * math.pi)) + (1.0 - w1) * np.exp(k2 * np.cos(ltan_rad - (15.5 / 12.0) * math.pi)))
@@ -3143,7 +3125,7 @@ def _sso_ltan_log_prior(ltan_rad: np.ndarray, band_tag: str, sharp: bool = False
 
 
 def _coherent_galactic_channels(epochs: list[dict]) -> list[tuple[str, bool]]:
-    """Select synchrotron-coherent Dicke channels [(key, is_low_vhf), ...], rejecting indoor switching RFI."""
+    """Select mutually coherent Galactic Dicke channels while rejecting uncorrelated local switching noise."""
     cand_defs = (("diff_db", True), ("diff_74_db", True), ("diff_151_db", False), ("diff_408_db", False))
     present: list[tuple[str, bool, dict[float, float]]] = []
     for key_g, low_vhf in cand_defs:
@@ -3183,7 +3165,7 @@ def _varpro_2d_surface_ll(
     ridge_lam: float = 0.0,
     max_b: float = 0.0,
 ) -> np.ndarray:
-    """Chunked 2D non-negative (optionally ridge-bounded) Variable Projection log-likelihood over (n_lats, n_lons)."""
+    """Evaluate chunked 2D non-negative ridge-regularized Variable Projection log-likelihood over (lat, lon)."""
     yc = y_vec - float(np.mean(y_vec))
     pen = max(0.0, float(ridge_lam)) * float(len(y_vec))
     ss_2d = np.empty((n_lats, n_lons), dtype=np.float64)
@@ -3204,6 +3186,7 @@ def _varpro_2d_surface_ll(
 
 
 def _diurnal_1090_template(tau: np.ndarray) -> np.ndarray:
+    """Evaluate the two-harmonic local solar hour-angle 1,090 MHz aviation traffic template."""
     return 0.80 * np.cos(tau - (14.0 / 12.0) * math.pi) - 0.20 * np.cos(2.0 * (tau - (3.25 / 12.0) * math.pi))
 
 
@@ -3215,7 +3198,7 @@ def solve_coldstart_nav(
     natural_only: bool = False,
     hi_stack: str | None = None,
 ) -> dict:
-    """Almanac-free, geographic-data-free, zero-bit whole-Earth cold-start locator."""
+    """Solve whole-Earth single-receiver coordinates and hemisphere from orbital and natural sky observables."""
     all_files = list(dict.fromkeys([survey_json, *(passes or [])]))
     if no_satellites:
         valid_passes: list[tuple[np.ndarray, np.ndarray, float]] = []
@@ -3268,7 +3251,7 @@ def solve_coldstart_nav(
         h_seed = float(np.clip(s_init.x[2], 450.0, 1450.0))
         _, n_bar_seed, gam_seed, _, _ = j2_secular_rates(h_seed, 86.0)
 
-        # 1) Intra-window coplanar Walker pearl clusters (<= 70 min, L-band >= 900 MHz shared-channel constellations; < 900 MHz VHF/UHF pair strictly by same-carrier consecutive revolutions below)
+        # Intra-window coplanar Walker pearl clusters (<= 70 min, L-band >= 900 MHz shared-band constellations)
         raw_clusters: list[list[tuple[np.ndarray, np.ndarray, float]]] = []
         for vp in valid_passes:
             if vp[2] < 900_000_000.0:
@@ -3325,7 +3308,7 @@ def solve_coldstart_nav(
                     coplanar_clusters.append((tc0, [(t - tc0, f, fr) for t, f, fr in cl_p]))
                     self_orbit_flags.append(False)
 
-        # 2) Same-spacecraft consecutive-orbit self-coplanar pairing (n_pearls == 1, m = 1 LEO revolution on identical carrier)
+        # Consecutive-orbit same-spacecraft self-coplanar pairing (n_pearls == 1, single LEO revolution on matching carrier)
         def _has_keplerian_scurve(vp_item: tuple[np.ndarray, np.ndarray, float]) -> bool:
             tk_v, fk_v, fr_v = vp_item
             fsc_v = max(0.05, float(fr_v) / 1_626_250_000.0)
@@ -3497,7 +3480,7 @@ def solve_coldstart_nav(
             coarse_lats = sorted({round(float(x), 1) for x in [*np.arange(2.0, 77.0, 6.0), max(2.0, min(76.0, cf_seed["abs_lat_deg"]))]})
 
             if any(self_orbit_flags):
-                # Exact 2D (lat, lon) Bayesian branch marginalization over ascending/descending consecutive-orbit VHF/UHF pairs
+                # 2D (lat, lon) branch-marginalized likelihood over ascending and descending consecutive-orbit VHF/UHF pairs
                 lats_g_abs = np.arange(3.0, 76.6, 3.5)
                 lats_g_signed = np.concatenate([-lats_g_abs[::-1], lats_g_abs])
                 ll_grid_2d = np.zeros((len(lats_g_signed), len(lons)), dtype=np.float64)
@@ -3643,7 +3626,7 @@ def solve_coldstart_nav(
                 all_frs = [cl_rp[0][2] for _, cl_rp in coplanar_clusters]
                 heterogeneous_shells = any(self_orbit_flags) or (max(all_frs) / max(1.0, min(all_frs)) > 1.25)
                 if heterogeneous_shells:
-                    # Independent per-shell (h_i, inc_i) profile likelihood across heterogeneous VHF/UHF & consecutive-orbit pairs
+                    # Per-shell (h_i, inc_i) profile likelihood across heterogeneous orbital shells
                     per_cl_p_lists = [[1] if is_sf else [6, 7, 8, 9, 10, 11, 12, 13, 14] for is_sf in self_orbit_flags]
                     per_cl_coarse = [
                         [(lv, *_eval_single_cluster(cl_rp, lv, [0, 1], p_lst, inc_candidates, (p_lst == [1]))) for lv in coarse_lats]
@@ -3943,7 +3926,7 @@ def solve_coldstart_nav(
     if float(np.max(ll_j3_hemi) - np.min(ll_j3_hemi)) > 0.1:
         stacked_layers.append("earth_j3_gravimetry")
 
-    # 2) Spherical Chapman ODE MUF Cutoff Likelihood (skipped under --natural-only whenever pure-natural continuum/tweek/HI channels exist)
+    # Spherical Chapman MUF cutoff likelihood (skipped under --natural-only when pure-natural sky channels exist)
     has_pure_natural_sky = bool(
         hi_epochs
         or any(("riometer_cna_db" in e) or isinstance(e.get("galactic_dicke"), dict) or isinstance(e.get("vlf_tweek"), dict) for e in iono_epochs)
@@ -3973,7 +3956,7 @@ def solve_coldstart_nav(
             if has_any_hf_open and float(np.max(ll_iono) - np.min(ll_iono)) > 0.5:
                 stacked_layers.append("chapman_muf_cutoff")
 
-    # 3) Multi-Band Natural & Opportunistic Single-Receiver Bayesian Stack
+    # Multi-band natural and opportunistic single-receiver log-likelihood stack
     ll_diurnal_lon = np.zeros_like(lons)
     ll_sso_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
     slat_v, clat_v = np.sin(np.radians(lats)), np.cos(np.radians(lats))
@@ -3989,7 +3972,7 @@ def solve_coldstart_nav(
         cos_z = slat_v[r0:r1, None, None] * sd_v[None, :, None] + clat_v[r0:r1, None, None] * (cd_v[:, None] * cos_ha)[None, :, :]
         return np.degrees(np.arccos(np.clip(cos_z, -1.0, 1.0)))
 
-    # Layer S2 (Opportunistic): VHF Meteor Rate + Ambipolar Diffusion Decay Time Spectroscopy (skipped under --natural-only)
+    # VHF meteor-scatter apex flux and ambipolar diffusion decay likelihood (skipped under --natural-only)
     ll_met_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
     met_eps: list[tuple[float, float, float]] = []
     met_tau_eps: list[tuple[float, float, float]] = []
@@ -4047,7 +4030,7 @@ def solve_coldstart_nav(
 
         span_mt_s = (met_tau_eps[-1][0] - met_tau_eps[0][0]) if len(met_tau_eps) >= 2 else 0.0
         if len(met_tau_eps) >= 2 and span_mt_s < 14400.0:
-            # Fast 15-180 min spin-up sector prior from absolute underdense ambipolar diffusion decay tau (45 ms dawn Apex vs 280 ms dusk Antapex)
+            # Early spin-up (< 4 h) sector prior from median underdense ambipolar diffusion decay time
             med_neg_ln = float(np.median([r[1] for r in met_tau_eps]))
             med_tau_ms = math.exp(-med_neg_ln)
             s_apx_est = float(np.clip(math.log(135.0 / max(15.0, med_tau_ms)) / 1.5, -0.85, 0.90))
@@ -4081,7 +4064,7 @@ def solve_coldstart_nav(
                 if "vhf_meteor_diffusion_decay" not in stacked_layers:
                     stacked_layers.append("vhf_meteor_diffusion_decay")
 
-    # Layer S1 (Opportunistic): Coherent Skywave Terminator Phase-Path Doppler + Parasitic LO Crystal Deskew (skipped under --natural-only)
+    # Coherent HF skywave terminator Doppler likelihood with passive LO crystal deskewing (skipped under --natural-only)
     ll_skydop_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
     skydop_rows: list[tuple[float, float, float]] = []
     if not natural_only:
@@ -4137,7 +4120,7 @@ def solve_coldstart_nav(
                 dfs_t = np.array([fc_v - f0_trk for _, fc_v in trk if abs(fc_v - f0_trk) <= 16.0], dtype=np.float64)
                 if len(dfs_t) < 5:
                     continue
-                # Reject non-fading 24/7 local motherboard/crystal spurs (zero ionospheric Doppler scintillation across day and night)
+                # Reject non-fading continuous local crystal spurs lacking diurnal ionospheric Doppler modulation
                 if span_tot_ep_s >= 43200.0 and len(trk) >= int(0.60 * len(iono_epochs)) and float(np.median(np.abs(dfs_t - np.median(dfs_t)))) < 0.08:
                     continue
                 for idx_e, fc_v in trk:
@@ -4154,7 +4137,7 @@ def solve_coldstart_nav(
                 else circular_utc_voronoi_slots(skydop_rows, slot_hours=0.25)
             )
             if len(ts_sd) >= 4 and float(np.max(df_sd) - np.min(df_sd)) >= 0.35:
-                # Stream exact dMUF/dt per 64-row latitude block (O(1) ~70 MB RAM instead of 676 MB full stack, bit-exact)
+                # Stream dMUF/dt templates in 64-row latitude blocks
                 w_sd_spin = 1.5 * min(1.0, span_sd_s / 14400.0)
                 ll_skydop_2d = _varpro_2d_surface_ll(
                     df_sd,
@@ -4245,9 +4228,9 @@ def solve_coldstart_nav(
         if len(ts_k) >= 5 and float(np.max(k4_v) - np.min(k4_v)) >= 0.04:
             ll_diurnal_lon += 0.5 * varpro_template_ll(np.log1p(np.maximum(0.0, k4_v)), _diurnal_1090_template(_solar_tau_matrix(ts_k)))
 
-    # Layer N1 (100% Natural): Kurtosis-Excised Cosmic-Noise Riometer D-Region Lyman-Alpha Absorption
+    # Cosmic-noise riometer D-region Lyman-alpha absorption likelihood
     ll_rio_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
-    # Reject riometer_cna_db if 35.5 MHz reference band was contaminated (<50% Gaussian bins) or exhibits >0.32 dB startup jitter
+    # Require >= 50% Gaussian bins and bounded floor variance/excursion on the 35.5 MHz riometer reference
     ref35_bins = [int(b["gauss_bins"]) for e in iono_epochs for b in (e.get("bands") or []) if b.get("f_mhz") == 35.5 and "gauss_bins" in b]
     ref35_fls = [float(b["gauss_floor_db"]) for e in iono_epochs for b in (e.get("bands") or []) if b.get("f_mhz") == 35.5 and "gauss_floor_db" in b]
     rio_ref_clean = (not ref35_bins or float(np.mean(ref35_bins)) >= 360.0) and (len(ref35_fls) < 6 or (float(np.std(ref35_fls)) <= 0.32 and float(np.ptp(ref35_fls)) <= 0.95))
@@ -4267,13 +4250,13 @@ def solve_coldstart_nav(
             ll_rio_2d = _varpro_2d_surface_ll(y_r, _cna_blk, len(lats), len(lons), min_sig2=0.015, weight=1.0)
             stacked_layers.append("natural_cosmic_riometer_cna")
 
-    # Layer N2 (100% Natural): Co-Timed Gaussian-Pure Upper-HF & Radio-Astronomy Galactic Synchrotron Consensus Stack
+    # Multi-session Galactic synchrotron drift-scan consensus likelihood
     gal_eps = [(float(e["utc"]), float(e["galactic_dicke"]["diff_db"])) for e in iono_epochs if isinstance(e.get("galactic_dicke"), dict) and "diff_db" in e["galactic_dicke"]]
     ll_gal_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
     gal_series_cands: list[tuple[str, bool, list[tuple[float, float, float]]]] = []
 
-    # Group A: Co-timed upper-HF Gaussian cosmic window (preferring 27.0..29.0 MHz above heavy low-HF F2 refraction, regressed per-clean-epoch against cleanest >=30.5 MHz thermal ref)
-    # Partition into continuous hardware-gain sessions at any outage > 45 min, or at any fast restart / session_id change that shifts the 446 MHz reference floor by >= 1.5 dB
+    # Upper-HF Gaussian cosmic window (27-29 MHz regressed per session against >= 30.5 MHz thermal reference)
+    # Split hardware-gain sessions at outages > 45 min or restarts shifting the 446 MHz reference floor by >= 1.5 dB
     gal_iono_eps = list(iono_epochs)
     gal_sess_id: dict[float, int] = {}
     n_gal_sess = 1
@@ -4407,7 +4390,7 @@ def solve_coldstart_nav(
                         if len(rows_hf) >= 5 and (rows_hf[-1][0] - rows_hf[0][0]) >= 2700.0:
                             gal_series_cands.append((f"hf_gauss_{fm_h}M", True, rows_hf))
 
-    # Group B: VHF/UHF Dicke continuum ladder (per-epoch >=50% Gaussian purity, >=25% epoch occupancy, and per-session Huber IRLS multi-band thermal regression)
+    # VHF/UHF Dicke continuum ladder with Gaussian-bin gating and per-session Huber IRLS thermal regression
     raw_gd_eps = [e for e in gal_iono_eps if isinstance(e.get("galactic_dicke"), dict) and "fl_446_db" in e["galactic_dicke"]]
     used_raw_gd = False
     if len(raw_gd_eps) >= 5 and (float(raw_gd_eps[-1]["utc"]) - float(raw_gd_eps[0]["utc"])) >= 2700.0:
@@ -4440,7 +4423,7 @@ def solve_coldstart_nav(
                         r_mat = np.array([r[2] for r in use_gd], dtype=np.float64)
                         rows_gd = _huber_irls_persess(ts_gr, r_mat, yk_r)
                         if len(rows_gd) >= min_occ_gd and (rows_gd[-1][0] - rows_gd[0][0]) >= 2700.0:
-                            # Above 140 MHz an omni antenna sees <60 K Galactic swing (<0.22 dB); larger std is thermal/RFI drift
+                            # Reject > 140 MHz channels whose residual spread exceeds expected < 0.25 dB omnidirectional Galactic contrast
                             if (not lv_k) and float(np.std([r[1] for r in rows_gd])) > 0.25:
                                 continue
                             gal_series_cands.append((fl_k, lv_k, rows_gd))
@@ -4517,7 +4500,7 @@ def solve_coldstart_nav(
                     ll_gal_2d += (scale_gal * float(w_ch)) * ll_b
             stacked_layers.append("natural_galactic_synchrotron")
 
-    # Layer N3 (100% Natural): Dispersed Lightning Sferic Tweek Waveguide Cutoff Step
+    # Dispersed VLF lightning sferic waveguide cutoff step likelihood
     ll_tweek_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
     tw_rows = [
         (float(e["utc"]), -float(e["vlf_tweek"]["fc1_hz"]), float(e["vlf_tweek"].get("strokes", 5)))
@@ -4538,7 +4521,7 @@ def solve_coldstart_nav(
             )
             stacked_layers.append("natural_sferic_tweek_waveguide")
 
-    # Layer N4 (100% Natural): Sidereal-Difference 21 cm Neutral Hydrogen Barycentric Acceleration Interferometry
+    # Sidereal-difference 21 cm neutral-hydrogen barycentric orbital acceleration likelihood
     ll_hi_2d = np.zeros((len(lats), len(lons)), dtype=np.float64)
     if len(hi_epochs) >= 8:
         t_sid_earth = 86164.0905
@@ -4699,7 +4682,7 @@ def solve_blackout_clock(
     no_satellites: bool = False,
     natural_only: bool = False,
 ) -> dict:
-    """Recover absolute UTC clock offset at a known station (lat0, lon0) during a GPS/NTP blackout."""
+    """Recover absolute UTC clock offset at a known (lat0, lon0) station from passive sky and orbital observables."""
     all_files = list(dict.fromkeys([survey_json, *(passes or [])]))
     iono_epochs: list[dict] = []
     for fp in all_files:
@@ -4818,7 +4801,7 @@ def solve_blackout_clock(
 
 
 def solve_locate(args: argparse.Namespace) -> dict:
-    """Unified single-station navigator: whole-Earth cold-start, blackout UTC clock, spoof audit, TLE fix, or zenith ephemeris."""
+    """Dispatch single-station whole-Earth location, blackout UTC clock recovery, spoof auditing, TLE fixes, or zenith ephemeris."""
     passes = list(getattr(args, "passes", None) or [])
     if getattr(args, "tle", None):
         if len(passes) < 2:
@@ -4870,7 +4853,7 @@ def solve_locate(args: argparse.Namespace) -> dict:
 
 
 def solve_origin(args: argparse.Namespace) -> dict:
-    """Unified single-station signal classifier (orbital, airborne, sidereal, stationary, OTH skywave) & Keplerian gravimeter."""
+    """Classify a single-station RF emission (orbital, airborne, sidereal, stationary, or OTH skywave) and invert Keplerian gravimetry."""
     lat0 = float(args.lat)
     lon0_opt = getattr(args, "lon", None)
     no_pilot = bool(getattr(args, "no_pilot", False))
@@ -5142,7 +5125,7 @@ def solve_origin(args: argparse.Namespace) -> dict:
 
 
 def _http_get_bytes(url: str, timeout: float = 20.0) -> bytes:
-    """Fetch public radio observation payloads with generic headers and zero operator identifiers."""
+    """Fetch public radio observation payloads over HTTP with generic client headers."""
     req = urllib.request.Request(
         url,
         headers={
@@ -5168,7 +5151,7 @@ def capture_kiwisdr_iq(
     return_gps_flag: bool = False,
     return_meta: bool = False,
 ):
-    """Stream GPSDO-nanosecond-aligned 12 kHz complex IQ directly from a public KiwiSDR WebSocket endpoint."""
+    """Stream GPSDO-timestamped 12 kHz complex IQ from a public KiwiSDR WebSocket endpoint."""
     ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
     ts_tag = int(time.time())
     path = f"/kiwi/{ts_tag}/SND"
@@ -5312,7 +5295,7 @@ def capture_kiwisdr_iq(
 
 
 def capture_spyserver_iq(host: str, port: int, freq_hz: int, seconds: float) -> tuple[np.ndarray, float, float]:
-    """Stream raw Int16 complex IQ from a public Airspy SpyServer TCP node."""
+    """Stream Int16 complex IQ from a public Airspy SpyServer TCP endpoint."""
     with socket.create_connection((host, int(port)), timeout=6.0) as sock:
         sock.settimeout(6.0)
 
@@ -5385,6 +5368,7 @@ def fetch_satnogs_observations(obs_ids: list[int]) -> list[dict]:
 
 
 def _parse_lat_lon_pair(val: str | None) -> tuple[float, float] | None:
+    """Parse a comma-separated 'lat,lon' string into a pair of floating-point degrees."""
     if not val or not str(val).strip():
         return None
     pts = [float(x.strip()) for x in str(val).split(",")]
@@ -5394,6 +5378,7 @@ def _parse_lat_lon_pair(val: str | None) -> tuple[float, float] | None:
 
 
 def _parse_bbox_spec(val: str | None) -> tuple[float, float, float, float] | None:
+    """Parse a 'lat_min,lat_max,lon_min,lon_max' bounding-box string into a 4-tuple of degrees."""
     if not val or not str(val).strip():
         return None
     pts = [float(x.strip()) for x in str(val).split(",")]
@@ -5403,6 +5388,7 @@ def _parse_bbox_spec(val: str | None) -> tuple[float, float, float, float] | Non
 
 
 def _parse_near_spec(val: str | None) -> tuple[float, float, float] | None:
+    """Parse a 'lat,lon,radius_km' geodesic cap string into a 3-tuple."""
     if not val or not str(val).strip():
         return None
     pts = [float(x.strip()) for x in str(val).split(",")]
@@ -5423,7 +5409,7 @@ def discover_global_receivers(
     near_target: tuple[float, float, float] | None = None,
     azimuth_target: tuple[float, float] | None = None,
 ) -> list[dict]:
-    """Discover online public KiwiSDR (0-32 MHz) and SpyServer receivers with hardware, region, and GDOP stratification."""
+    """Query and filter online public KiwiSDR and Airspy SpyServer directories with azimuthal GDOP stratification."""
     net_m = network.strip().lower()
     f_hz = float(freq_hz)
     dur_s = float(seconds)
@@ -5589,7 +5575,7 @@ def discover_global_receivers(
 
 
 def solve_discover(args: argparse.Namespace) -> dict:
-    """Granular global SDR receiver discovery, hardware filtering, and azimuthal GDOP stratification."""
+    """Run CLI global SDR receiver discovery with hardware, geographic, and GDOP filtering."""
     f_hz = float(args.freq_mhz) * 1.0e6 if getattr(args, "freq_mhz", None) is not None else float(args.freq_khz) * 1000.0
     az_tgt = _parse_lat_lon_pair(getattr(args, "target", None))
     cands = discover_global_receivers(
@@ -5629,7 +5615,7 @@ def solve_discover(args: argparse.Namespace) -> dict:
 
 
 def deskew_unlocked_streams(records: list[dict]) -> list[dict]:
-    """Parasitically discipline crystal-drifting / buffer-jittered streams onto GPSDO-locked anchors via in-band carriers & HBT sferics."""
+    """Align crystal-drifting and buffer-jittered IQ streams onto GPSDO-locked anchors using in-band carriers and HBT sferics."""
     if len(records) < 2:
         return records
     anchors = [r for r in records if r.get("has_gps")]
@@ -5704,7 +5690,7 @@ def deskew_unlocked_streams(records: list[dict]) -> list[dict]:
                     fs_e,
                 )
                 if snr_z >= 4.5:
-                    # lag_s > 0 means feature appears at larger sample index in u -> u started EARLIER by lag_s!
+                    # Positive lag_s indicates the feature arrives at a later sample index in u (stream u started earlier by lag_s)
                     u["t0"] = float(anc_r["t0"]) - lag_s
                     u["has_utc"] = True
                     dt_corr = float(anc_r["t0"]) - lag_s
@@ -5715,7 +5701,7 @@ def deskew_unlocked_streams(records: list[dict]) -> list[dict]:
 
 
 def resolve_station_specs(args: argparse.Namespace, default_freq_hz: float, default_seconds: float = 8.0) -> list[str]:
-    """Merge explicit --stations, --stations-file, and --auto-global directory discovery (max_stations=0 uses all online nodes)."""
+    """Combine explicit station specs, station files, and automatic global directory discovery."""
     specs: list[str] = [str(s).lstrip("\ufeff").strip() for s in (getattr(args, "stations", None) or []) if str(s).strip()]
     if getattr(args, "stations_file", None):
         sf_p = pathlib.Path(args.stations_file)
@@ -5749,7 +5735,7 @@ def resolve_station_specs(args: argparse.Namespace, default_freq_hz: float, defa
 
 
 def load_station_cohort(specs: list[str], loader_fn, max_parallel: int = 28) -> list[dict]:
-    """Parallel station loader suppressing network drops on live URIs while propagating local file errors."""
+    """Load multi-station IQ records in parallel, skipping unreachable live network endpoints."""
     if not specs:
         return []
 
@@ -5771,7 +5757,7 @@ def load_station_cohort(specs: list[str], loader_fn, max_parallel: int = 28) -> 
 
 
 def align_utc_streams(records: list[dict], min_overlap_s: float = 3.0) -> tuple[float | None, float | None]:
-    """Sub-sample Kaiser-sinc align all UTC-disciplined IQ streams in records onto the maximum-coverage overlap window."""
+    """Align UTC-tagged IQ records onto their common overlap interval via sub-sample Kaiser-sinc resampling."""
     utc_r = [r for r in records if r.get("has_utc") and "iq" in r and len(r["iq"]) >= 32]
     if len(utc_r) < 2:
         return None, None
@@ -5813,7 +5799,7 @@ def align_utc_streams(records: list[dict], min_overlap_s: float = 3.0) -> tuple[
 
 
 def run_harvest(args: argparse.Namespace) -> dict:
-    """Harvest synchronized multi-station KiwiSDR + SpyServer IQ cohorts with Kaiser-sinc UTC alignment and crystal deskewing."""
+    """Capture synchronized multi-station KiwiSDR and SpyServer IQ cohorts with Kaiser-sinc UTC alignment and crystal deskewing."""
     f_hz = float(args.freq_mhz) * 1.0e6 if getattr(args, "freq_mhz", None) is not None else float(args.freq_khz) * 1000.0
     dur_s = float(args.seconds)
     max_par = max(2, int(args.max_parallel))
@@ -5959,7 +5945,7 @@ def run_harvest(args: argparse.Namespace) -> dict:
 
 
 def load_iq_source(src: str, default_rate_hz: float = 48_000.0) -> tuple[np.ndarray, float, float, float | None]:
-    """Load complex IQ samples, sample rate (Hz), start UTC, and optional carrier MHz from a file or live URI."""
+    """Load complex IQ samples, sample rate, start UTC, and nominal carrier frequency from a file or URI."""
     s = src.strip()
     if s.startswith("kiwi://"):
         u = urllib.parse.urlparse(s)
@@ -6001,7 +5987,7 @@ def load_iq_source(src: str, default_rate_hz: float = 48_000.0) -> tuple[np.ndar
 
 
 def _load_uncontrolled_station(spec: str, default_rate_hz: float = 48_000.0) -> dict:
-    """Parse 'lat,lon,path_or_uri' into normalized station coordinates, IQ/envelope stream, or Doppler track."""
+    """Parse a 'lat,lon,path_or_uri' station specification into coordinates and IQ, envelope, or Doppler series."""
     parts = spec.lstrip("\ufeff").split(",", 2)
     if len(parts) != 3:
         raise SystemExit(f"Station spec must be 'lat,lon,path_or_uri': {spec}")
@@ -6050,7 +6036,7 @@ def load_cohort_records(
     default_freq_hz: float = 14_074_000.0,
     default_rate_hz: float = 48_000.0,
 ) -> tuple[list[dict], float]:
-    """Unified cohort loader preserving manifest.json GPSDO UTC epochs, ADC hardware classes, and common-grid alignment."""
+    """Load a harvested cohort directory or manifest while preserving GPSDO timestamps and ADC hardware classes."""
     gen_only = bool(getattr(args, "genuine_kiwi", False))
     cohort_arg = getattr(args, "cohort", None)
     mf_path: pathlib.Path | None = None
@@ -6130,6 +6116,7 @@ def load_cohort_records(
 
 
 def _apply_cohort_window(recs: list[dict], window_s: tuple[float, float] | None) -> list[dict]:
+    """Slice cohort IQ records to the relative time window [start_s, end_s]."""
     if window_s is None or not recs:
         return recs
     w0, w1 = max(0.0, float(window_s[0])), float(window_s[1])
@@ -6149,7 +6136,7 @@ def _apply_cohort_window(recs: list[dict], window_s: tuple[float, float] | None)
 
 
 def wgs84_surface_grid_ecef(lats_deg: np.ndarray, lons_deg: np.ndarray) -> np.ndarray:
-    """Vectorized (len(lats)*len(lons), 3) WGS84 surface ECEF grid in meters."""
+    """Compute a flattened (len(lats) * len(lons), 3) grid of WGS84 surface ECEF coordinates in meters."""
     la2, lo2 = np.radians(lats_deg)[:, None], np.radians(lons_deg)[None, :]
     nc_g = WGS84_A / np.sqrt(1.0 - WGS84_E2 * np.sin(la2) ** 2)
     return np.stack([
@@ -6167,7 +6154,7 @@ def hbt_cross_correlate_delay(
     max_lag_samp: int,
     fs_hz: float,
 ) -> tuple[float, float]:
-    """Sub-sample HBT power-envelope delay (t_target - t_ref in seconds) and MAD-robust z-score."""
+    """Estimate sub-sample Hanbury Brown-Twiss power-envelope delay and MAD-normalized z-score."""
     cc = np.fft.irfft(np.conj(f_ref_rfft) * f_target_rfft, n=n_fft) / float(n_len)
     win = np.concatenate([cc[n_fft - max_lag_samp :], cc[: max_lag_samp + 1]])
     lags = np.arange(-max_lag_samp, max_lag_samp + 1, dtype=np.float64)
@@ -6191,7 +6178,7 @@ def triangulate_spherical_wavefront(
     lat_bound_deg: float = 85.0,
     corridor_arcs: list[tuple[np.ndarray, np.ndarray, bool]] | None = None,
 ) -> tuple[float, float, float, float, float]:
-    """General spherical wavefront arrival-time triangulator (ionospheric shockwaves, grid trips, and VLF sferics)."""
+    """Triangulate emitter coordinates and propagation speed from spherical wavefront arrival times."""
     t_min = min(x[2] for x in obs_lat_lon_t)
     dt_obs = np.array([x[2] - t_min for x in obs_lat_lon_t], dtype=np.float64)
     rx_lats = np.array([x[0] for x in obs_lat_lon_t], dtype=np.float64)
@@ -6258,7 +6245,7 @@ def triangulate_spherical_wavefront(
 
 
 def solve_zero_anchor_slam(args: argparse.Namespace) -> dict:
-    """Location-blind parasitic assimilation & joint zero-bit radio SLAM across anonymous, clock-skewed receivers."""
+    """Jointly solve receiver coordinates, emitter positions, clock skews, and drift rates across anonymous nodes."""
     node_paths = list(args.nodes)
     if len(node_paths) < 4:
         raise SystemExit("array --nodes requires at least 4 anonymous station JSON files for joint receiver-emitter bundle adjustment")
@@ -6727,7 +6714,7 @@ def extract_subband_iq(
     notch_hz: tuple[float, float] | None = None,
     min_fs_sub: float = 2400.0,
 ) -> tuple[np.ndarray, float, float]:
-    """Alias-free FFT bandpass isolation, baseband centering, and decimation returning (z_sub, fs_sub, snr_db)."""
+    """Isolate, center, and decimate a passband sub-channel via alias-free FFT filtering."""
     z = np.asarray(iq, dtype=np.complex64)
     z = z - np.mean(z)
     n = len(z)
@@ -6775,7 +6762,7 @@ def inspect_passband(
     min_snr_db: float = 6.0,
     merge_gap_hz: float = 200.0,
 ) -> dict:
-    """Multi-station passband discovery, Gabor RMS bandwidth CRLB, Spectral Kurtosis, and cyclostationary rate analyzer."""
+    """Segment multi-station passband emissions and compute Gabor TDOA CRLBs, Spectral Kurtosis, and cyclostationary rates."""
     iq_recs = [r for r in records if "iq" in r and len(r["iq"]) >= 512]
     if not iq_recs:
         raise SystemExit("inspect requires at least one IQ stream or cohort")
@@ -6960,7 +6947,7 @@ def inspect_passband(
 
 
 def solve_inspect(args: argparse.Namespace) -> dict:
-    """CLI entrypoint for granular passband signal discovery, Gabor CRLB scoring, and cyclostationary classification."""
+    """Run CLI passband emission segmentation, Gabor CRLB scoring, and cyclostationary rate analysis."""
     src_in = getattr(args, "input_source", None)
     def_fs = float(getattr(args, "rate_hz", 48_000))
     if src_in and not getattr(args, "cohort", None):
@@ -6982,7 +6969,7 @@ def closure_vet_baselines(
     raw_pairs: list[dict],
     tol_s: float = 0.00080,
 ) -> tuple[list[dict], float, np.ndarray, list[int]]:
-    """2-core biconnected graph filter + Huber-IRLS potential projection enforcing exact triangle closure tau_ij + tau_jk - tau_ik = 0."""
+    """Filter baselines to the biconnected 2-core and project delays onto triangle cycle closure via Huber IRLS."""
     if len(raw_pairs) < 3 or n_stations < 3:
         return raw_pairs, 0.0, np.zeros(n_stations, dtype=np.float64), []
 
@@ -7058,6 +7045,7 @@ def closure_vet_baselines(
 
 
 def _off_causal_z_score(cc: np.ndarray, c_idx: np.ndarray, bg_mask: np.ndarray, fs_sub: float) -> tuple[int, float, float] | None:
+    """Score the interior causal cross-correlation peak against off-causal background MAD."""
     if len(c_idx) < 3:
         return None
     pk_l = int(np.argmax(cc[c_idx]))
@@ -7087,7 +7075,7 @@ def correlate_cohort(
     env_lp_hz: float = 0.0,
     closure_tol_ms: float = 0.85,
 ) -> dict:
-    """Canonical multi-method baseline correlator (caf, scot, fm, hbt, auto) with 2-core triangle cycle-closure vetting."""
+    """Estimate pairwise sub-band delays and LO offsets (caf, scot, fm, hbt, auto) with 2-core cycle-closure vetting."""
     iq_recs = [r for r in records if "iq" in r and len(r["iq"]) >= 256]
     if len(iq_recs) < 3:
         raise SystemExit("correlate requires at least 3 stations with IQ streams")
@@ -7272,7 +7260,7 @@ def correlate_cohort(
 
 
 def solve_correlate(args: argparse.Namespace) -> dict:
-    """CLI entrypoint for sub-band baseline correlation and 2-core triangle cycle-closure vetting."""
+    """Run CLI pairwise baseline correlation and 2-core triangle cycle-closure vetting."""
     recs, f_hz = load_cohort_records(args, default_rate_hz=float(getattr(args, "rate_hz", 48_000)))
     bp = tuple(float(x) for x in args.bandpass_hz) if getattr(args, "bandpass_hz", None) else None
     nt = tuple(float(x) for x in args.notch_hz) if getattr(args, "notch_hz", None) else None
@@ -7300,13 +7288,13 @@ def invert_tdoa_wavefront(
     f_center_hz: float = 14_000_000.0,
     propagation: str = "auto",
 ) -> dict:
-    """Invert cycle-closure-vetted baselines with per-station ionospheric tomography, twilight tilt, and spoof-station quarantine."""
+    """Invert vetted TDOA baselines across inhomogeneous spherical skywave, waveguide, or 3D line-of-sight geometry."""
     sts = corr_obj.get("stations") or []
     bls_raw = corr_obj.get("baselines") or []
     if len(sts) < 3 or len(bls_raw) < 3:
         raise SystemExit(f"Wavefront inversion requires at least 3 vetted baselines (got {len(bls_raw)})")
 
-    # Stage 0: Pre-inversion blind sky-audit quarantine for stations whose claimed coords conflict with their passive sky fix
+    # Pre-inversion passive sky-audit quarantine for stations conflicting with their claimed coordinates
     quarantined_stations: list[dict] = []
     banned_idx: set[int] = set()
     for k_s, st_d in enumerate(sts):
@@ -7489,7 +7477,7 @@ def invert_tdoa_wavefront(
 
         fit_res = _solve_cohort_pass(bls)
 
-        # Stage 2: Automatic leave-one-out geometric spoof/clock-outlier station quarantine (up to 2 passes on >=5 stations)
+        # Leave-one-out geometric residual quarantine for spoofed or clock-offset stations
         for _ in range(2):
             used_c = fit_res["used_st"]
             if len(used_c) < 5:
@@ -7627,7 +7615,7 @@ def invert_tdoa_wavefront(
 
 
 def solve_array(args: argparse.Namespace) -> dict:
-    """Unified multi-station engine: coherent/skywave TDOA, HBT parallax, 6-DOF FDOA, or zero-anchor Radio SLAM (--nodes)."""
+    """Invert multi-station skywave or 3D TDOA wavefronts, HBT parallax, 6-DOF FDOA maneuvers, or zero-anchor Radio SLAM."""
     if getattr(args, "nodes", None):
         return solve_zero_anchor_slam(args)
 
@@ -7868,7 +7856,7 @@ def solve_array(args: argparse.Namespace) -> dict:
 
 
 def solve_sense(args: argparse.Namespace) -> dict:
-    """Unified passive Earth-system & power-grid remote sensing: Bragg ocean, solar flare, N-wave shock, tectonic, sprites, or grid."""
+    """Run passive Earth-system and power-grid sensing across Bragg ocean, solar flare, shock, tectonic, sprite, and AC grid modes."""
     mode = str(getattr(args, "mode", "auto") or "auto").strip().lower()
     def_fs = float(getattr(args, "rate_hz", 48_000))
     max_par = int(getattr(args, "max_parallel", 28))
@@ -8451,7 +8439,7 @@ def solve_sense(args: argparse.Namespace) -> dict:
 
 
 def solve_cosmography(args: argparse.Namespace) -> dict:
-    """Tabula Rasa planetary & stellar reconstruction using ONLY universal physical constants (C_MPS, HI_REST_HZ)."""
+    """Reconstruct an unknown planet's rotation, radius, mass, gravity, J2/J3 oblateness, and host-star orbit from (c, nu_HI)."""
     c_light = C_MPS
     nu_hi = HI_REST_HZ
     archive = json.loads(pathlib.Path(args.archive_json).read_text(encoding="utf-8-sig"))
@@ -8639,7 +8627,7 @@ def solve_cosmography(args: argparse.Namespace) -> dict:
 
 
 def _restart_rtl_usb_device() -> str:
-    """Restart a wedged RTL2832U (USB 0BDA:2838) through pnputil on Windows; requires an elevated token."""
+    """Restart a wedged local RTL2832U USB device via pnputil on Windows when no custom BLINDFIX_IQ_CMD is active."""
     if os.environ.get("BLINDFIX_IQ_CMD", "").strip():
         return "skipped (custom BLINDFIX_IQ_CMD active)"
     if os.name != "nt":
@@ -8662,6 +8650,7 @@ def _restart_rtl_usb_device() -> str:
 
 
 def _atomic_write_json(path: pathlib.Path, obj: dict) -> None:
+    """Write a JSON file atomically via an fsynced temporary file while maintaining a rolling .bak copy."""
     payload_bytes = json.dumps(obj, indent=2).encode("utf-8")
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "wb") as fh:
@@ -8693,6 +8682,7 @@ def _atomic_write_json(path: pathlib.Path, obj: dict) -> None:
 
 
 def _load_json_with_bak(path: pathlib.Path, log_fn=None) -> dict | None:
+    """Load a JSON file, quarantining unreadable files and falling back to the rolling .bak copy."""
     bak = path.with_suffix(path.suffix + ".bak")
     if path.is_file():
         try:
@@ -8717,7 +8707,7 @@ def _load_json_with_bak(path: pathlib.Path, log_fn=None) -> dict | None:
 
 
 def run_survey(args: argparse.Namespace) -> dict:
-    """Unified local SDR acquisition: LEO Doppler arc (--leo-only), single sky survey (--out), or multi-hour campaign (--out-dir)."""
+    """Acquire a single sky snapshot (--out), a segmented LEO Doppler arc (--leo-only), or a continuous campaign (--out-dir)."""
     f_leo = int(round(float(getattr(args, "freq_mhz", 1626.25)) * 1e6))
     gain_db = float(getattr(args, "gain", 49.6))
     no_sats = bool(getattr(args, "no_satellites", False))
@@ -8926,7 +8916,7 @@ def run_survey(args: argparse.Namespace) -> dict:
                 ep = _measure_hf_skywave_epoch(include_satellites=(not no_sats), natural_only=nat_only)
                 ep["session_id"] = surv_session_id
                 iono_epochs.append(ep)
-                # Optional end-of-epoch passive 1,420.4058 MHz folded 21 cm HI accumulation (after cold HF/VHF sweeps so silicon cools 12+ min before next epoch)
+                # End-of-epoch passive 1,420.4058 MHz folded 21 cm spectral accumulation
                 if with_hi and _archive_span_hr() >= 1.0:
                     try:
                         t_hi_u = time.time()
@@ -8934,7 +8924,7 @@ def run_survey(args: argparse.Namespace) -> dict:
                             int(round(HI_REST_HZ)), 3, 2.0, 560.0, 49.6, 1024, 145_000.0, "shi"
                         )
                         f_off_hi = idx_hi * df_hi
-                        # Bin into 128 compact spectral channels across +-150 kHz for deep multi-week co-addition
+                        # Bin folded spectrum into 128 channels across +/-150 kHz for sidereal co-addition
                         edges_hi = np.linspace(-150_000.0, 150_000.0, 129)
                         prof_128 = np.zeros(128, dtype=np.float32)
                         for b_hi in range(128):
@@ -8947,7 +8937,7 @@ def run_survey(args: argparse.Namespace) -> dict:
                         core_m = np.abs(f_off_hi) <= 130_000.0
                         raw_snr_hi = float(np.max(sm_hi[core_m]) / sig_hi) if np.any(core_m) else 0.0
                         gmst_hi = float(j2000_solar_gmst(t_hi_u)[0]) % (2.0 * math.pi)
-                        # Append compact 128-bin folded spectrum row to hi_21cm_stack.npz (fsync + .bak hardened against power loss)
+                        # Append 128-bin spectrum row to hi_21cm_stack.npz and hi_21cm_stack.jsonl
                         hi_bak_file = out_dir / "hi_21cm_stack.npz.bak"
                         utcs_s = gmsts_s = profs_s = None
                         if hi_stack_file.is_file():
@@ -9181,11 +9171,43 @@ def run_survey(args: argparse.Namespace) -> dict:
 
 
 def solve_selftest(_args: argparse.Namespace) -> dict:
-    """Closed-loop algebraic unit tests synthesized from the file's own forward models (not empirical RF benchmarks)."""
+    """Verify source invariants and closed-loop forward-model algebraic recovery across synthetic test cases."""
+    src_tree = ast.parse(pathlib.Path(__file__).read_text(encoding="utf-8"))
+    bad_docs: list[str] = []
+    n_top_defs = 0
+    top_body_set = set(src_tree.body)
+    for node_s in ast.walk(src_tree):
+        if isinstance(node_s, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            doc_s = ast.get_docstring(node_s, clean=False)
+            if isinstance(node_s, ast.Module) or node_s in top_body_set:
+                if node_s in top_body_set:
+                    n_top_defs += 1
+                if doc_s is None or not doc_s.strip():
+                    bad_docs.append(f"missing:{getattr(node_s, 'name', 'module')}")
+            if doc_s is not None and "\n" in doc_s.strip():
+                bad_docs.append(f"multiline:{getattr(node_s, 'name', 'module')}")
+    seen_bind: dict[str, int] = {}
+    dup_bind: list[str] = []
+    for node_b in src_tree.body:
+        if isinstance(node_b, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            b_names = [node_b.name]
+        elif isinstance(node_b, ast.Assign):
+            b_names = [x.id for t in node_b.targets for x in ast.walk(t) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)]
+        elif isinstance(node_b, ast.AnnAssign) and isinstance(node_b.target, ast.Name):
+            b_names = [node_b.target.id]
+        else:
+            continue
+        for nm_b in b_names:
+            if nm_b in seen_bind:
+                dup_bind.append(f"{nm_b}:{seen_bind[nm_b]}:{node_b.lineno}")
+            seen_bind[nm_b] = node_b.lineno
+    ok_docstrings = not bad_docs
+    ok_bindings = not dup_bind
+
     rng = np.random.default_rng(42)
     f_ref = 1_626_416_666.67
 
-    # 1) Single-pass multi-channel Keplerian gravimetry test (bursts interleaved across 3 unknown FDMA channels)
+    # Single-pass multi-channel Keplerian gravimetry unit check
     lat_g = 34.08
     t_arc = np.linspace(-95.0, 105.0, 54)
     f_syn, _ = eci_rotating_doppler(t_arc, math.radians(lat_g), 0.04, 780.0, -1850.0, f_ref, lat_g, inc_deg=86.4)
@@ -9197,7 +9219,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
     tr = fit_tracks_and_invert_orbit(bursts, lat_g)["tracks"][0]
     ok_grav = (tr["n_bursts"] >= 50) and (abs(tr["gm_ratio"] - 1.0) < 0.02) and (abs(tr["spherical_free_altitude_km"] - 780.0) < 35.0)
 
-    # 2) Closed-loop synthetic forward-model unit tests (not field measurements)
+    # Closed-loop synthetic cold-start unit checks across orbital and sky-only configurations
     band_grid = [24.8, 25.9, 26.5, 27.185, 28.4, 29.6, 31.3, 35.5]
 
     def _synth_chapman_epoch(ts_ep: float, lat_s: float, lon_s: float) -> dict:
@@ -9286,7 +9308,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
                         g151 = 0.42 * t_gal - 1.1 + float(rng_st_loc.normal(0.0, 0.03))
                         g408 = 0.18 * t_gal - 0.4 + float(rng_st_loc.normal(0.0, 0.02))
                         fc1_v = 2750.0 - 980.0 / (1.0 + math.exp(-(chi_d - 96.5) / 1.3)) + float(rng_st_loc.normal(0.0, 18.0))
-                        # Intentionally inject corrupted manmade 1090 MHz & corrupted 49 MHz PSU noise to verify strict --natural-only & coherence rejection
+                        # Inject synthetic 1,090 MHz traffic and uncorrelated 49 MHz noise to test --natural-only and coherence gating
                         ep_list.append({
                             "utc": ts_e,
                             "bands": [],
@@ -9387,7 +9409,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             "ok": bool(case_ok),
         })
 
-    # 3) Verify unified locate (clock + audit + ephem), origin (orbital + skywave + gravimetry), array (HBT + FDOA + SLAM), sense (all 6 modes), and cosmography
+    # Synthetic unit checks for locate, origin, array, SLAM, crystal deskewing, sense modes, and cosmography
     with tempfile.TemporaryDirectory(prefix="bf_inv_") as td_inv:
         clk_err_s = -19_380.0
         t_sso_true = 1_704_338_400.0
@@ -9791,7 +9813,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
         deskew_unlocked_streams(recs_dk)
         ok_deskew = abs(float(recs_dk[1]["deskew_hz"]) - df_true_hz) <= 0.08 and abs(float(recs_dk[1]["t0"]) - (1_704_350_000.0 - lag_true_s)) <= 0.003
 
-        # 4) Verify granular inspect + 2D CAF correlate + 2-core cycle closure + 1-hop skywave & clone-delay cohort solver
+        # Synthetic unit checks for passband inspect, 2D CAF correlate, cycle closure, and 1-hop skywave inversion
         coh_dir = pathlib.Path(td_inv) / "sw_cohort"
         coh_dir.mkdir(parents=True, exist_ok=True)
         tx_sw_la, tx_sw_lo, h_sw_true, clone_bias_s = 25.05, 121.52, 225.0, +0.0042
@@ -9831,12 +9853,12 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             and abs(float(geo_sw.get("clone_delay_bias_ms", 0.0)) - 4.2) <= 0.6
         )
 
-        # Synthetic 3D twilight ionospheric tilt (+80 km day->night) + 350 km spoofed-station quarantine unit check
+        # Synthetic 3D twilight ionospheric tilt and spoofed-station quarantine unit check
         t_twi_ut = 1_704_322_800.0  # Dusk terminator crossing North America (~23:00 UTC)
         tx_tw_la, tx_tw_lo = 39.50, -92.00
         st_tw_true = [(42.5, -71.5), (33.8, -84.4), (44.9, -93.2), (30.3, -97.7), (39.7, -105.0), (47.6, -122.3), (34.1, -118.2)]
         st_tw_claimed = list(st_tw_true)
-        st_tw_claimed[6] = (34.1, -114.2)  # Station 6 displaced 369 km radially from true antenna!
+        st_tw_claimed[6] = (34.1, -114.2)  # Displace station 6 by 369 km to test outlier quarantine
         _, w_nt_true = _midpoint_twilight_state(tx_tw_la, tx_tw_lo, np.array([s[0] for s in st_tw_true]), np.array([s[1] for s in st_tw_true]), t_twi_ut)
         h_tw_true = 215.0 + 80.0 * w_nt_true
         tau_tw_true = np.array([float(skywave_slant_path_km(geodesic_distance_km(tx_tw_la, tx_tw_lo, rla, rlo), hk)) / C_KMS for (rla, rlo), hk in zip(st_tw_true, h_tw_true)])
@@ -9861,7 +9883,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             and geodesic_distance_km(float(res_tomo["origin_lat_deg"]), float(res_tomo["origin_lon_deg"]), tx_tw_la, tx_tw_lo) <= 22.0
         )
 
-        # Synthetic 21 cm HI stack birdie/comb excision + multi-week sidereal barycentric recovery check
+        # Synthetic 21 cm HI comb-excision and sidereal barycentric recovery unit check
         rng_hi_st = np.random.default_rng(2027)
         hi_edges = np.linspace(-150_000.0, 150_000.0, 129)
         hi_fc = 0.5 * (hi_edges[:-1] + hi_edges[1:])
@@ -9904,7 +9926,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             and geodesic_distance_km(float(res_hi_nav["map_lat_deg"]), float(res_hi_nav["map_lon_deg"]), hi_lat_t, hi_lon_t) <= 350.0
         )
 
-        # Synthetic multi-session Galactic thermal-step & flipped-slope inverse-variance weighting check
+        # Synthetic multi-session Galactic thermal-step and inverse-variance weighting unit check
         rng_ms = np.random.default_rng(2028)
         ms_lat_t, ms_lon_t = 40.5, -74.0
         i_ms_la = int(np.argmin(np.abs(lats_st - ms_lat_t)))
@@ -9935,7 +9957,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
             and float(res_ms_nav.get("hemisphere_probability", 0.0)) >= 0.85
         )
 
-        # Synthetic crystal-free VHF/UHF (137.62 MHz + 437.02 MHz) consecutive-orbit (n_pearls == 1) blind 2D cold-start check
+        # Synthetic crystal-free VHF/UHF consecutive-orbit (n_pearls == 1) 2D cold-start unit check
         rng_vu = np.random.default_rng(2029)
         vu_lat_t, vu_lon_t = 45.29, -75.73
         vu_pfiles = []
@@ -9968,7 +9990,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
         )
 
     all_ok = (
-        all_ok and ok_clock and ok_ori_sat and ok_ori_sw and ok_arr_pw and ok_arr_tr and ok_arr_fd
+        all_ok and ok_docstrings and ok_bindings and ok_clock and ok_ori_sat and ok_ori_sw and ok_arr_pw and ok_arr_tr and ok_arr_fd
         and ok_sense_oc and ok_sense_sh and ok_sense_fl and ok_audit and ok_tectonic and ok_sprites
         and ok_grid and ok_cosmo and ok_slam and ok_deskew and ok_inspect and ok_gran_sw and ok_tomo_q
         and ok_hi_stack and ok_gal_ms and ok_vhf_consec
@@ -9978,6 +10000,11 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
         "selftest_ok": bool(all_ok),
         "evaluation_scope": "SYNTHETIC_FORWARD_MODEL_UNIT_TESTS_ONLY",
         "empirical_rf_hardware": False,
+        "source_invariants": {
+            "one_line_docstrings_ok": bool(ok_docstrings),
+            "single_module_bindings_ok": bool(ok_bindings),
+            "top_level_definitions": int(n_top_defs),
+        },
         "gravimetry": {
             "fused_bursts": tr["n_bursts"],
             "recovered_altitude_km": tr["spherical_free_altitude_km"],
@@ -10027,7 +10054,7 @@ def solve_selftest(_args: argparse.Namespace) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Provenance Classification, Human-Signal Alerts & Toolbox Registry
+# Provenance Classification and Toolbox Registry
 # ---------------------------------------------------------------------------
 
 _HUMAN_LAYERS = {
@@ -10066,7 +10093,7 @@ _TOOLBOX_REGISTRY = {
 
 
 def _build_provenance(cmd: str, args: argparse.Namespace, res: dict) -> dict:
-    """Classify toolbox membership and emit explicit alerts for conventional triangulation or human RF signal dependencies."""
+    """Classify subcommand toolbox membership and emit alerts whenever conventional triangulation or human signals are used."""
     human_sources: list[str] = []
     alerts: list[str] = []
     conv_tdoa = False
@@ -10154,7 +10181,7 @@ def _build_provenance(cmd: str, args: argparse.Namespace, res: dict) -> dict:
 
 
 def solve_toolbox(_args: argparse.Namespace) -> dict:
-    """List blindfix toolboxes, subcommand boundaries, and human-signal vs. pure-natural tiers."""
+    """Return the structured registry of blindfix toolboxes and pure-natural versus human-signal command tiers."""
     return {
         "mode": "BLINDFIX_TOOLBOX_REGISTRY",
         "pure_natural_commands": [
@@ -10168,10 +10195,11 @@ def solve_toolbox(_args: argparse.Namespace) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# CLI Entrypoint (with optional generic BLINDFIX_SSH_HOST forwarding)
+# Command-Line Interface
 # ---------------------------------------------------------------------------
 
 def _add_discovery_filter_args(parser: argparse.ArgumentParser) -> None:
+    """Attach receiver hardware, region, and GDOP filtering flags to an argparse subparser."""
     parser.add_argument("--gps-only", action="store_true", help="Restrict to hardware GPSDO-disciplined receivers")
     parser.add_argument("--genuine-kiwi", action="store_true", help="Exclude 122.88 MHz Web-888/RaspSDR clones with distinct DDC group delay")
     parser.add_argument("--bbox", default=None, help="Geographic bounding box 'lat_min,lat_max,lon_min,lon_max'")
@@ -10180,6 +10208,7 @@ def _add_discovery_filter_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_cohort_args(parser: argparse.ArgumentParser, default_sec: float = 8.0) -> None:
+    """Attach multi-station cohort input and live-discovery flags to an argparse subparser."""
     parser.add_argument("--cohort", default=None, help="Harvested cohort directory or manifest.json preserving GPSDO UTC epochs")
     parser.add_argument("--window-s", nargs=2, type=float, metavar=("START_S", "END_S"), default=None, help="Optional relative time slice [start_s, end_s] for burst/TDMA isolation")
     parser.add_argument("--stations", nargs="*", default=[], help="Station specs 'lat,lon,path_or_uri' (.wav/.iq/.json, kiwi://, spyserver://, https://)")
@@ -10194,6 +10223,7 @@ def _add_cohort_args(parser: argparse.ArgumentParser, default_sec: float = 8.0) 
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Construct the top-level CLI argument parser and all subcommand definitions."""
     ap = argparse.ArgumentParser(description="Almanac-free, geographic-data-free, zero-bit terrestrial geolocation, interferometry, planetary sensing, gravimetry, and 21 cm spectroscopy.")
     ap.add_argument("--port", default=None, help="Optional Flipper serial port override")
     ap.add_argument("--quiet-alerts", action="store_true", help="Suppress stderr provenance/human-signal alerts (JSON provenance block is still included)")
@@ -10364,6 +10394,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    """Run the CLI entrypoint with optional BLINDFIX_SSH_HOST remote forwarding and provenance reporting."""
     ssh_host = os.environ.get("BLINDFIX_SSH_HOST", "").strip()
     if ssh_host:
         remote_py = os.environ.get("BLINDFIX_REMOTE_PYTHON", "python3")

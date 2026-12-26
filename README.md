@@ -14,12 +14,23 @@ Across uncontrolled public or remote receivers (`kiwi://` WebSocket IQ, `spyserv
 
 ## Setup and Verification
 
-Requires Python 3.10+ and `numpy` (`scipy` optional; `pyserial` optional for `--allow-tx`). `selftest` runs closed-loop algebraic unit tests synthesized from the program's own forward equations to check solver wiring; those synthetic numbers do not represent empirical RF hardware accuracy.
+Requires Python 3.10+ and `numpy` (`scipy` optional; `pyserial` optional for `--allow-tx`). `selftest` checks source invariants (every docstring one line and every module-level name bound once) and runs closed-loop algebraic unit tests synthesized from the program's own forward equations; those synthetic numbers do not represent empirical RF hardware accuracy.
 
 ```bash
 pip install -r requirements.txt
 python blindfix.py selftest
 ```
+
+## Empirical Hardware Results
+
+Field measurements below were recorded on an uncalibrated indoor 8-bit RTL2832U (`0bda:2838`) whip antenna and on coordinate-blind third-party public VHF/UHF (`137.5 / 436.7 MHz`) SpyServer streams, with zero satellite catalogs, zero decoded packet bits, and zero geographic maps.
+
+| Hardware & Mode | Signals Used | Span | Measured Whole-Earth Error |
+|---|---|---|---|
+| Indoor RTL2832U (`locate`) | L-band LEO Doppler + diurnal sky (`16` passes) | `24 h` | `377 km` MAP / `383 km` mean (`98.9%` hemisphere; `110–170 km` latitude in `2–3` passes) |
+| Indoor RTL2832U (`locate --no-satellites`) | Zero satellites (meteors, HF skywave, `1,090 MHz`, Galactic) | `11–18 d` | `530–756 km` MAP (`88.2%–94.8%` hemisphere) |
+| Indoor RTL2832U (`locate --no-satellites --natural-only`) | Pure natural Milky Way continuum (`0` satellites, `0` manmade) | `24 h` -> `15.9 d` | `821 km` mean at `24 h` -> `513 km` MAP at `11.4 d` -> `364 km` mean / `396 km` MAP at `15.9 d` |
+| Public Multi-User VHF/UHF SpyServers (`--leo-bands 137.5,436.7 --no-pilot`) | Uncontrolled shared internet radios (North America, East Asia, Southern Hemisphere) | `54–106 h` | `91.2%–99.9%` true hemisphere on all three (`604 km` best fix; `5,276–8,117 km` full-run range under multi-user preemption and `45°` ORBCOMM mixing) |
 
 ## Subcommands
 
@@ -28,7 +39,7 @@ Every CLI invocation attaches a top-level `provenance` block classifying toolbox
 | Subcommand | Function |
 |---|---|
 | `toolbox` | List categorized toolboxes and pure-natural versus human-signal command tiers. |
-| `selftest` | Run closed-loop synthetic forward-model unit tests checking solver algebra (not empirical RF measurements). |
+| `selftest` | Check source invariants and run closed-loop synthetic forward-model unit tests (solver algebra, not empirical RF measurements). |
 | `discover` | Query, filter (`--gps-only`, `--genuine-kiwi`, `--bbox`, `--near`), and GDOP-stratify (`--target`) online global KiwiSDR and Airspy SpyServer receivers. |
 | `harvest` | Capture synchronized multi-station KiwiSDR + SpyServer IQ cohorts (`--max-stations 0` or `--stations-file`) with 16-tap Kaiser-sinc UTC alignment and crystal deskewing (`--out-dir`). |
 | `inspect` | Segment multi-station or single-stream passband signals and compute Gabor RMS bandwidth TDOA CRLBs, Spectral Kurtosis, and cyclostationary symbol/sweep rates. |
@@ -71,4 +82,4 @@ python blindfix.py hi --lat 40.0 --lon -105.3 --cycles 10
 
 ## Operational Privacy
 
-Capture JSON files written by `survey` contain UTC timestamps and carrier Doppler tracks that `locate --tle` can invert against public catalogs to locate the receiving antenna within several kilometers. `.gitignore` excludes `.iq`, `.npz`, `.tle`, and capture JSON files by default.
+Capture JSON files written by `survey` contain UTC timestamps and carrier Doppler tracks that `locate --tle` can invert against public catalogs to locate the receiving antenna within several kilometers. `.gitignore` excludes `.iq`, `.npz`, `.tle`, `.jsonl`, `.bak`, and capture JSON files by default.
