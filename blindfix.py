@@ -2784,14 +2784,26 @@ def _score_fast_natural_sky_layers(
         d_ch = (cos_eff ** 1.3) / (1.0 + np.exp((chi - 96.14) / 1.1))
         return chi, d_ch
 
-    _muf_loc_cache: dict[int, np.ndarray] = {}
+    _dec_muf_slots: dict[int, tuple[float, np.ndarray]] = {}
+    _col_b_fn = np.arange(len(lons), dtype=np.int32)
+    _dlon_r_fn = 2.0 * math.pi / float(len(lons))
+
+    def _muf_ring_fast(utc_s: float) -> np.ndarray:
+        gm_r, ra_s, s_dec, *_ = j2000_solar_gmst(utc_s)
+        ph_now = float(gm_r - ra_s)
+        dec_k = int(round(math.asin(float(np.clip(s_dec, -1.0, 1.0))) / 0.0012))
+        if dec_k not in _dec_muf_slots:
+            _dec_muf_slots[dec_k] = (ph_now, chapman_muf_grid(utc_s, lats, lons)[0])
+        ph_ref, mg_ref = _dec_muf_slots[dec_k]
+        sh_f = (ph_now - ph_ref) / _dlon_r_fn
+        k0_f = int(math.floor(sh_f))
+        fr_f = sh_f - float(k0_f)
+        idx0_f = (_col_b_fn + k0_f) % len(lons)
+        return (1.0 - fr_f) * mg_ref[:, idx0_f] + fr_f * mg_ref[:, (idx0_f + 1) % len(lons)]
 
     def _rogers_edges_cube(f_mhz_arr: np.ndarray, utc_s: float, trx_k: float = 2200.0, tau10_0: float = 1.60) -> np.ndarray:
         _, d_ch = _chi_dchap(utc_s)
-        mk = int(round(utc_s / 180.0))
-        if mk not in _muf_loc_cache:
-            _muf_loc_cache[mk] = chapman_muf_grid(mk * 180.0, lats, lons)[0]
-        fof2 = _muf_loc_cache[mk] / 3.15
+        fof2 = _muf_ring_fast(utc_s) / 3.15
         tg = _gal_at(utc_s)
         t29_k = 11500.0 * tg
         beta = 2.58 - 0.08 * ((tg - 1.2) / 1.2)
@@ -2983,8 +2995,9 @@ def _score_fast_natural_sky_layers(
                 if rlo_s and rhi_s:
                     spy_rio_mw.append((w_i, float(np.median(rhi_s)) - float(np.median(rlo_s))))
 
+        min_w_occ = max(2, n_mw - max(1, n_mw // 4))
         ref_cubes_mw = {w_i: _rogers_edges_cube(np.array([25.61], dtype=np.float64), mw_tms[w_i])[0] for w_i in range(n_mw)}
-        valid_fb_mw = [(fm_v, pts) for fm_v, pts in sorted(dicke_by_f_mw.items()) if len(pts) >= max(2, n_mw - 1) and 0.15 <= float(np.ptp([p[1] for p in pts])) <= 18.0]
+        valid_fb_mw = [(fm_v, pts) for fm_v, pts in sorted(dicke_by_f_mw.items()) if len(pts) >= min_w_occ and 0.15 <= float(np.ptp([p[1] for p in pts])) <= 18.0]
         if valid_fb_mw:
             wt_bm = 1.40 / math.sqrt(float(len(valid_fb_mw)))
             for fm_v, pts in valid_fb_mw:
@@ -2994,7 +3007,7 @@ def _score_fast_natural_sky_layers(
                 ll_coarse += wt_bm * _bayes_varpro_tw(ys_f, gs_f, b0_w=0.70, sb_w=0.45, sig_w=0.65)
             used_iris_mw = True
 
-        if len(vlf_2k_mw) >= max(2, n_mw - 1):
+        if len(vlf_2k_mw) >= min_w_occ:
             ws_v2 = [p[0] for p in vlf_2k_mw]
             yv_v2 = np.array([p[1] for p in vlf_2k_mw], dtype=np.float64)
             if 0.30 <= float(np.ptp(yv_v2)) <= 12.0:
@@ -3011,7 +3024,7 @@ def _score_fast_natural_sky_layers(
             ], axis=0)
             ll_coarse += 0.55 * _bayes_varpro_tw(yv_fc / 100.0, g_fc / 100.0, b0_w=0.85, sb_w=0.45, sig_w=0.55)
             used_vlf_mw = True
-        if len(rho_mw) >= max(2, n_mw - 1):
+        if len(rho_mw) >= min_w_occ:
             ws_rh = [p[0] for p in rho_mw]
             yv_rh = np.array([p[1] for p in rho_mw], dtype=np.float64)
             g_rh = np.stack([0.13 + 0.53 / (1.0 + np.exp(-(w_chis_dchs[wi][0] - 94.5) / 11.0)) for wi in ws_rh], axis=0)
@@ -3023,7 +3036,7 @@ def _score_fast_natural_sky_layers(
             used_vlf_mw = True
 
         for f_hi_m, ser_hi in ((25.61, hi_25_mw), (28.95, hi_28_mw)):
-            if len(ser_hi) >= max(2, n_mw - 1):
+            if len(ser_hi) >= min_w_occ:
                 ws_h = [p[0] for p in ser_hi]
                 yv_h = np.array([p[1] for p in ser_hi], dtype=np.float64)
                 if 0.18 <= float(np.ptp(yv_h)) <= 2.80:
@@ -3033,13 +3046,13 @@ def _score_fast_natural_sky_layers(
 
         for fk_sg, b0_sg, sb_sg in ((49.0, 0.85, 0.45), (73.8, 0.70, 0.40), (151.5, 0.25, 0.18)):
             pts_sg = spy_gal_mw.get(fk_sg, [])
-            if len(pts_sg) >= max(2, n_mw - 1):
+            if len(pts_sg) >= min_w_occ:
                 ws_sg = [p[0] for p in pts_sg]
                 yv_sg = np.array([p[1] for p in pts_sg], dtype=np.float64)
                 g_sg = np.stack([(np.log1p(0.85 * _gal_at(mw_tms[wi])) if fk_sg < 100.0 else _gal_at(mw_tms[wi])) for wi in ws_sg], axis=0)
                 ll_coarse += _bayes_varpro_tw(yv_sg, g_sg, b0_w=b0_sg, sb_w=sb_sg, sig_w=0.20)
                 used_gr_mw = True
-        if len(spy_rio_mw) >= max(2, n_mw - 1):
+        if len(spy_rio_mw) >= min_w_occ:
             ws_sr = [p[0] for p in spy_rio_mw]
             yv_sr = np.array([p[1] for p in spy_rio_mw], dtype=np.float64)
             g_sr = np.stack([w_chis_dchs[wi][1] for wi in ws_sr], axis=0)
@@ -5223,9 +5236,9 @@ def solve_coldstart_nav(
         if ref_cands_hf:
             _, f_ref_h = max(ref_cands_hf)
             f_ref_hf_clean = f_ref_h
-            hf_min_f = 27.0 if any(27.0 <= fm_c <= 29.0 for fm_c in f_all_hf) else 25.0
-            for fm_h in f_all_hf:
-                if hf_min_f <= fm_h <= 29.0 and (f_ref_h - fm_h) >= 2.0:
+            hf_cands_top = [fm_c for fm_c in f_all_hf if 25.0 <= fm_c <= 29.0 and (f_ref_h - fm_c) >= 2.0]
+            for fm_h in (hf_cands_top[-1:] if hf_cands_top else []):
+                if True:
                     g_all_pairs: list[tuple[float, float, float, bool]] = []
                     for e in hf_g_eps:
                         b_map = {float(b["f_mhz"]): b for b in e.get("bands", []) if b.get("pll_locked", True) and "gauss_floor_db" in b}
@@ -9996,6 +10009,7 @@ def run_survey(args: argparse.Namespace) -> dict:
                 if sdr_fail_streak >= 3 and (time.time() - last_usb_reset) >= 1800.0:
                     last_usb_reset = time.time()
                     _log(f"SDR failed {sdr_fail_streak} consecutive sweeps; restarting USB device: {_restart_rtl_usb_device()}")
+                    surv_session_id = int(round(time.time()))
             continue
 
         if no_sats:
@@ -10105,6 +10119,7 @@ def run_survey(args: argparse.Namespace) -> dict:
                 if sdr_fail_streak >= 3 and (time.time() - last_usb_reset) >= 1800.0:
                     last_usb_reset = time.time()
                     _log(f"SDR failed {sdr_fail_streak} consecutive captures; restarting USB device: {_restart_rtl_usb_device()}")
+                    surv_session_id = int(round(time.time()))
 
         next_wake = min(t_end, next_hf_t)
         if in_leo_win:
