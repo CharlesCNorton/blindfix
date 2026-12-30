@@ -1,0 +1,296 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=1in,top=.87in,bottom=.9in]{geometry}
+\usepackage{amsmath,amssymb,graphicx,booktabs}
+\graphicspath{{figures/}}
+\usepackage[font=small,tableposition=top]{caption}
+\usepackage{hyperref}
+\hypersetup{
+  hidelinks,
+  pdftitle={Terrestrial Geolocation from Natural Sky Radiation and Uncataloged Satellite Doppler},
+  pdfauthor={Charles C. Norton},
+  pdfsubject={Passive radio geolocation and sky radiometry},
+  pdfkeywords={radio geolocation, Galactic synchrotron, ionosphere, VLF sferics, Doppler orbit determination}
+}
+\emergencystretch=3em
+\setlength{\tabcolsep}{8pt}
+\renewcommand{\arraystretch}{1.07}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.72}
+\clubpenalty=10000
+\widowpenalty=10000
+\makeatletter
+\renewcommand{\paragraph}{\@startsection{paragraph}{4}{\z@}{1.4ex \@plus .4ex \@minus .2ex}{-1em}{\normalfont\normalsize\bfseries}}
+\makeatother
+\newcommand{\dd}{\mathrm{d}}
+
+\title{Terrestrial Geolocation from Natural Sky Radiation and Uncataloged Satellite Doppler}
+\author{Charles C. Norton}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Radio geolocation ordinarily relies on satellite navigation messages, orbital element catalogs, or terrestrial maps of transmitters, coastlines and power grids. Here we determine whole-Earth observer latitude, longitude and hemisphere from a single uncalibrated receiver using universal physical and astronomical constants alone. In the purely natural regime, where all spacecraft and manmade signals are excluded, the estimator combines diffuse Galactic synchrotron drift scans, solar-driven decametric D- and F2-region radiative transfer, dispersive lightning sferic waveguide cutoffs, and neutral-hydrogen line profiles. Subtracting each frequency channel's mean across repeated 10-minute bursts cancels arbitrary static antenna responses and breaks solstice solar-zenith conjugacy between the Northern and Southern hemispheres. On an uncalibrated indoor wideband whip antenna, natural Galactic continuum fixes converge to 364~km in posterior mean (396~km MAP), dedicated 10-minute wideband bursts reach 1,870~km MAP with $2.0^\circ$ longitude error, and 104 of 104 short wideband windows recover the true hemisphere. Across 1,464 ten-minute captures recorded over 24~h on 248 uncontrolled public receivers worldwide, multi-wave trajectories achieve 81.8\% class-balanced hemisphere accuracy (85.9\% on a 134-station blind holdout) and lie $4.73\sigma$ below a 20,000-trial station-label permutation null, with fixes down to 180~km. When uncataloged overhead satellite carriers are admitted without bit decoding, closed-form chord geometry and $J_3$ frozen-perigee asymmetry yield 377~km error in 24~h.
+\end{abstract}
+
+\section{Introduction}
+Shortly after the launch of Sputnik~1, Guier and Weiffenbach showed that the orbit of an Earth satellite could be determined from the Doppler curve recorded during a single pass at a known ground station~\cite{guier}. Inverting that relation to locate an unknown receiver from a known satellite ephemeris became the basis of the Transit navigation system and of modern opportunistic positioning with low-Earth-orbit constellations~\cite{khalife,orabi}. All such methods require either decoded navigation messages or an external catalog of two-line orbital elements, whereas terrestrial radio positioning requires surveyed beacon coordinates or maps of broadcast stations, coastlines and $50/60\text{~Hz}$ utility grids. When catalogs, packet payloads and geographic maps are all unavailable, an observer's position on an oblate rotating planet can be inferred only from invariant physical couplings between Earth's rotation, its gravitational potential, its sunlit ionosphere and the anisotropic radio sky.
+
+Each component of the natural radio environment carries distinct geometric information. Above about $30\text{~MHz}$ the ionosphere is largely transparent, and the diffuse sky is dominated by Galactic synchrotron radiation mapped at $408\text{~MHz}$ by Haslam et al.~\cite{haslam} and parameterized across frequency by global sky models and dipole drift-scan experiments~\cite{gsm,rogers,mozdzen}; switched comparison against a quiet higher-frequency reference suppresses receiver gain fluctuations~\cite{dicke}, while fourth-order Spectral Kurtosis excises non-Gaussian interference without channel tables~\cite{nita}. Between $3$ and $30\text{~MHz}$, cosmic radiation is gated by F2-layer plasma reflection and attenuated by sunlit D-region Lyman-$\alpha$ absorption proportional to $1/f^2$ along a spherical Chapman column~\cite{chapman,little}. At very low frequencies ($0.8$--$10\text{~kHz}$), lightning strokes launch dispersed tweek atmospherics in the Earth--ionosphere waveguide whose first transverse-magnetic cutoff frequency $f_{c1} = c/(2h)$ tracks the diurnal step of the D-region reflection height between roughly $71$ and $88\text{~km}$~\cite{wait,ohya}. At $1420.4058\text{~MHz}$, Galactic neutral-hydrogen emission~\cite{ewen} exhibits both differential Galactic rotation and the projection of Earth's heliocentric velocity onto the observer's rotating zenith.
+
+Here we combine these natural observables---and, in separate tiers, opportunistic meteor-trail diffusion~\cite{greenhow} and uncataloged coplanar satellite Doppler arcs---to recover whole-Earth coordinates $(\phi,\lambda)$ and hemisphere from universal physical constants alone. We test the method on a single indoor wideband receiver over intervals from 3~minutes to 21.8~days and across 2,543 coordinate-blind captures on 248 uncontrolled public receivers worldwide, and examine the limits imposed by antenna bandwidth, local noise and solar declination.
+
+\section{Natural sky observables}\label{sec:sky}
+\subsection{Spectral-Kurtosis cosmic floors and Galactic Dicke regression}
+To separate stationary thermal and cosmic continuum noise from occupied spectrum without frequency allocation tables, each raw IQ record is partitioned into $M$ non-overlapping short-time Fourier frames $X_m(k)$. For circular complex Gaussian noise, the zero-centered Spectral Kurtosis statistic in frequency bin $k$,
+\begin{equation}
+  \mathrm{SK}(k) = \frac{M}{M + 1}\left(\frac{M \sum_{m=1}^{M} \lvert X_m(k)\rvert^4}{\left(\sum_{m=1}^{M} \lvert X_m(k)\rvert^2\right)^2} - 2\right),\label{eq:sk}
+\end{equation}
+has expectation $-2/(M+1)$ and asymptotic variance $4/M$, taking positive values on impulsive or pulsed interference and negative values on constant-envelope carriers~\cite{nita}. Retaining only bins with $\lvert\mathrm{SK}(k)\rvert \le 0.20$ yields a clean Gaussian noise floor $F(f,t)$ in decibels whenever a sufficient fraction of the passband survives ($420$ of $1024$ bins on $2.048\text{~MHz}$ VHF/UHF captures).
+
+Because diffuse Galactic brightness temperature falls rapidly with frequency as $T_{\mathrm{sky}}(f) \propto f^{-\beta}$ with $\beta \approx 2.52$--$2.58$~\cite{rogers,mozdzen}, the sky contributes thousands of kelvins at $28$--$74\text{~MHz}$ but less than $25\text{~K}$ at $446.5\text{~MHz}$ (Table~\ref{tab:schedule}), well below the noise temperature of an uncooled receiver. Symmetric A--B--B--A switching between cosmic-active channels and a $446.5\text{~MHz}$ reference therefore tracks receiver gain and silicon temperature drift directly~\cite{dicke}. Across multi-week campaigns spanning outages or USB re-initializations, epochs are segmented by hardware session identifiers. Within each session, $3.2\text{-MAD}$ reference excursions are removed and each channel $f \in \{28.4, 49.0, 73.8, 151.5, 408.0\}\text{~MHz}$ is regressed independently against the co-timed reference floor via Huber iteratively reweighted least squares~\cite{huber}. Sessions are then combined into $7.5^\circ$ Greenwich Mean Sidereal Time bins using weighted medians with weights inversely proportional to squared session residual MAD. At most one clean upper-HF window ($28.4\text{~MHz}$, regressed against $35.5\text{~MHz}$) enters alongside the independent VHF/UHF channels so that adjacent HF frequencies sharing a common ionospheric path do not reinforce one another inside the multi-band spatial consensus kernel.
+
+\begin{table}[t]
+  \centering
+  \caption{Natural sky frequency tiers, quiet-sky brightness temperatures $T_{\mathrm{sky}}$, and physical observables.}
+  \label{tab:schedule}
+  \footnotesize
+  \setlength{\tabcolsep}{0pt}
+  \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrl@{}}
+\toprule
+Band tier & Sampled frequencies & $T_{\mathrm{sky}}$ (K) & Primary observable\\
+\midrule
+VLF waveguide & $0.8$--$9.6\text{~kHz}$ & -- & Tweek cutoff $f_{c1}$, $m=2$ survival, $2$--$3.5\text{~kHz}$ trough\\
+Decametric HF & $3.52$--$25.61\text{~MHz}$ & $1.5\times 10^4$--$3\times 10^5$ & F2 cosmic iris, sunlit D-region $1/f^2$ absorption\\
+HF/VHF riometer & $28.4, 31.3, 35.5\text{~MHz}$ & $6\times 10^3$--$1.3\times 10^4$ & Fixed-pair Lyman-$\alpha$ cosmic noise absorption\\
+VHF/UHF Dicke & $49.0, 73.8, 151.5, 408\text{~MHz}$ & $20$--$5.5\times 10^3$ & Galactic synchrotron sidereal drift\\
+UHF thermal ref. & $446.5\text{~MHz}$ & $15$--$28$ & Receiver gain and silicon thermal reference\\
+L-band hyperfine & $1420.4058\text{~MHz}$ & $5$--$90$ & Galactic H\,\textsc{i} rotation and barycentric Doppler\\
+\bottomrule
+  \end{tabular*}
+\end{table}
+
+\subsection{Decametric radiative transfer, VLF tweeks and 21~cm hydrogen}
+Below $30\text{~MHz}$, cosmic background radiation reaching a ground antenna is shaped by F2-layer reflection near critical frequency $f_{o\mathrm{F2}} \approx \mathrm{MUF}/3.15$ and non-deviative D-region absorption driven by solar Lyman-$\alpha$ ionization at solar zenith angle $\chi_\odot(\phi,\lambda,t)$~\cite{chapman,little}:
+\begin{equation}
+  \mathcal{T}(f,\phi,\lambda,t) = \left[1 + \left(\frac{f_{o\mathrm{F2}}(\phi,\lambda,t)^2}{f^2}\right)^{2.2}\right]^{-0.75} \exp\!\left(-\min\!\left[14,\; \tau_{10}\,D(\chi_\odot)\left(\frac{10\text{~MHz}}{f}\right)^2\right]\right),\label{eq:trans}
+\end{equation}
+\begin{equation}
+  T_{\mathrm{eff}}(f,\phi,\lambda,t) = T_{29}(\phi,\mathrm{LST})\left(\frac{f}{28.95\text{~MHz}}\right)^{-\beta(\mathrm{LST})}\mathcal{T}(f,\phi,\lambda,t) + T_{\mathrm{ion}}\bigl[1 - \mathcal{T}(f,\phi,\lambda,t)\bigr],\label{eq:teff}
+\end{equation}
+where $D(\chi_\odot) = [\max(0, \cos\min(110^\circ,\chi_\odot) + 0.107)]^{1.3}/[1 + \exp((\chi_\odot - 96.14^\circ)/1.1^\circ)]$.
+
+In the $0.8$--$9.6\text{~kHz}$ VLF passband, all harmonics of both $50\text{~Hz}$ and $60\text{~Hz}$ ($\pm 9.5\text{~Hz}$) are excised identically so that utility grid frequency never informs location. Dispersed lightning sferics propagating over distance $d$ in the Earth--ionosphere waveguide follow the group-delay hyperbola of mode $m \in \{1,2\}$~\cite{wait,ohya},
+\begin{equation}
+  \tau_m(f) = \frac{d}{c}\left(1 - \frac{m^2 c^2}{4 h_{\mathrm{eff}}^2 f^2}\right)^{-1/2}, \qquad f_{c1}(\chi_\odot) = \frac{c}{2 h_{\mathrm{eff}}(\chi_\odot)},\label{eq:tweek}
+\end{equation}
+dropping from $f_{c1} \approx 2.08\text{~kHz}$ ($h_{\mathrm{eff}} \approx 72\text{~km}$) under sunlit D-region conditions to a nighttime mesospheric plateau near $1.855\text{~kHz}$ ($h_{\mathrm{eff}} \approx 81\text{~km}$) across $\chi_\odot \approx 93.5^\circ$, while stroke-to-tweek conversion efficiency $\rho(\chi_\odot)$ and $2.0$--$3.5\text{~kHz}$ waveguide transmission rise sharply after sunset. Where L-band bandwidth is available, dual-LO frequency-switched spectra around $\nu_{\mathrm{HI}} = 1420.40575\text{~MHz}$ provide crystal-shift-marginalized Galactic differential-rotation velocity profiles in 10-minute captures and, across sidereal-day pairs $t_2 - t_1 \approx k\,T_{\mathrm{sid}}$, isolate Earth's known heliocentric velocity change $\Delta\mathbf{v}_\oplus \cdot \hat{\mathbf{z}}(\phi,\mathrm{LST})$ free of static Galactic line structure.
+
+\section{Hemisphere conjugacy and cross-wave trajectories}\label{sec:diurnal}
+A single 10-minute observation restricted to $f < 30\text{~MHz}$ on an uncalibrated antenna suffers an intrinsic geometric degeneracy. Because unknown antenna efficiency, feedline loss and high-pass filtering introduce an arbitrary static gain curve $G_{\mathrm{ant}}(f)$ in decibels, single-epoch spectral matching must marginalize over affine scale and offset, absorbing more than $99\%$ of static Milky Way brightness contrast across a single HF octave. The surviving spectral curvature depends primarily on instantaneous solar zenith angle $\chi_\odot(\phi,\lambda,t_0)$ through $\cos\chi_\odot = \sin\phi\sin\delta_\odot + \cos\phi\cos\delta_\odot\cos H_\odot$. Loci of constant $\chi_\odot$ form small circles centered on the subsolar point $(\delta_\odot, \lambda_\odot)$ that cross both the Northern and Southern hemispheres symmetrically (Fig.~\ref{fig:mechanism}b).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=.98\linewidth]{sky_mechanism.pdf}
+  \caption{Cross-wave breaking of North/South solar-zenith conjugacy on a public HF/VLF receiver in South Africa ($\phi = -33.98^\circ$, $\lambda = +25.64^\circ$; open copper circles). (a) Measured cross-wave-centered $10.02 - 25.61\text{~MHz}$ noise-floor differences across local solar time (copper dots), compared with the radiative-transfer model at the true Southern summer latitude (teal) and at its Northern winter conjugate $+33.98^\circ$ (dashed slate). (b) Normalized whole-Earth likelihood surface from a single 10-minute burst, tracing a planet-spanning ring symmetric across both hemispheres (cross marks MAP peak). (c) Joint multi-wave likelihood surface for the same uncalibrated antenna, collapsing onto Southern Africa.}
+  \label{fig:mechanism}
+\end{figure}
+
+Observing the same receiver across $W \ge 2$ ten-minute bursts spanning $t_W - t_1 \ge 1\text{~h}$ removes both the static antenna unknown and the hemisphere degeneracy. Forming the Dicke-referenced floor $Y_{f,w} = q_{05}(f,t_w) - q_{05}(f_{\mathrm{ref}}, t_w)$ against fixed $f_{\mathrm{ref}} = 25.61\text{~MHz}$, subtracting the cross-wave mean cancels the time-invariant front-end difference $G_{\mathrm{ant}}(f) - G_{\mathrm{ant}}(f_{\mathrm{ref}})$ identically:
+\begin{equation}
+  \tilde{Y}_{f,w} = Y_{f,w} - \frac{1}{\lvert\mathcal{W}_f\rvert}\sum_{u \in \mathcal{W}_f} Y_{f,u} = \bigl[S_f(\phi,\lambda,t_w) - \bar{S}_f(\phi,\lambda)\bigr] + \varepsilon_{f,w}.\label{eq:center}
+\end{equation}
+Because low-HF antennas ($3.5$--$5\text{~MHz}$) are often partially clamped by local ambient noise even when $10$--$21\text{~MHz}$ tracks the sky cleanly, fitting one shared modulation scale across all bands would allow $3.5\text{~MHz}$'s large theoretical day--night template variance to dominate the likelihood. Instead, each clean band $f \in [4.5, 21.6]\text{~MHz}$ is scored independently via positive-prior Bayesian Variable Projection~\cite{golub},
+\begin{equation}
+  \hat{b}_f(\phi,\lambda) = \mathrm{clip}\!\left(\frac{\sum_{w} \tilde{Y}_{f,w}\tilde{G}_{f,w}(\phi,\lambda) + \lambda_f b_{0,f}}{\sum_{w} \tilde{G}_{f,w}(\phi,\lambda)^2 + \lambda_f},\; 0.15\,b_{0,f},\; 2.2\,b_{0,f}\right), \qquad \lambda_f = \frac{\sigma_f^2}{\sigma_{b,f}^2},\label{eq:varpro}
+\end{equation}
+and the per-band log-likelihoods are normalized by $W_{\mathrm{band}}^{-1/2}$ alongside identical cross-wave trajectories for the $2.0$--$3.5\text{~kHz}$ VLF waveguide trough, $f_{c1}(t_w)$, $\rho(t_w)$, and the $25.61$ and $28.95\text{~MHz}$ sidereal Milky Way drift. Over $8$--$24\text{~h}$, Northern and Southern points that shared $\chi_\odot(t_1)$ separate through solstice daylength duty cycle (Fig.~\ref{fig:mechanism}a,c) and persistent daytime VLF extinction ($\rho \le 0.08$ across $\ge 8\text{~h}$, impossible in the winter hemisphere), while requiring $W_{\min} = \max(2, W - \max(1, \lfloor W/4\rfloor))$ clean waves per band tolerates brief midday $25.6\text{~MHz}$ F2 openings on $8$--$13$-wave series without discarding the remaining clean waves.
+
+\section{Uncataloged satellite Doppler geometry}\label{sec:orbit}
+When uncataloged overhead spacecraft carriers ($137.5$, $436.75$ or $1626.25\text{~MHz}$) are admitted without orbital elements or decoded bits, multi-channel FDMA bursts within a pass are folded onto a common carrier trajectory via seventh-order Huber--RANSAC frequency ratios $\rho_k = f_k(t)/f_0(t)$. For coplanar passes $k \in \{0,\dots,P-1\}$---either consecutive satellites in a shared Walker plane within $70\text{~min}$ or a single sun-synchronous satellite re-acquired one nodal period later ($\Delta t \approx 95$--$105\text{~min}$, $N_{\mathrm{pearls}} = 1$)---spherical-shell fits to closest-approach time $t_k$ and angular miss distance $\psi_k$ define unit sightline vectors $\hat{\mathbf{q}}_k$ in the orbital frame. Earth rotation through $\Omega_{\mathrm{eff}}(t_j - t_i)$ then yields closed-form seeds for observer colatitude and orbital inclination,
+\begin{equation}
+  \cos\phi = \frac{\lVert \hat{\mathbf{q}}_j - \hat{\mathbf{q}}_i \rVert}{2\sin\!\left(\frac{1}{2}\Omega_{\mathrm{eff}}(t_j - t_i)\right)}, \qquad
+  \hat{\mathbf{z}}_{\mathrm{spin}} = \pm\frac{(\hat{\mathbf{q}}_1 - \hat{\mathbf{q}}_0) \times (\hat{\mathbf{q}}_2 - \hat{\mathbf{q}}_0)}{\lVert (\hat{\mathbf{q}}_1 - \hat{\mathbf{q}}_0) \times (\hat{\mathbf{q}}_2 - \hat{\mathbf{q}}_0) \rVert}, \qquad
+  \cos i = (\hat{\mathbf{z}}_{\mathrm{spin}})_z,\label{eq:chord}
+\end{equation}
+which initialize joint Golub--Pereyra variable projection~\cite{golub} over $(h, i, \Omega_0, u_0, \phi)$ with per-pass oscillator offset and linear thermal crystal drift projected out analytically. Across multi-plane $24\text{~h}$ surveys, north--south mirror symmetry of the Doppler curve is broken without catalogs through Earth's pear-shaped $J_3$ zonal harmonic, which locks frozen-orbit perigee to $\omega \approx 90^\circ$ with eccentricity $e_{\mathrm{frozen}} \approx -\frac{J_3}{2 J_2}\frac{R_\oplus}{a}\sin i$~\cite{kozai}, slowing Northern apogee passes relative to Southern perigee passes. At an intermediate zero-satellite tier, opportunistic unmapped terrestrial scatter adds underdense VHF meteor-trail ambipolar diffusion decay rates $\tau_{\mathrm{decay}}$ evaluated against Earth's ecliptic apex~\cite{greenhow} and coherent $26.5$--$28.4\text{~MHz}$ skywave terminator Doppler ($\Delta f \propto +\partial_t\mathrm{MUF}$) passively deskewed against continuous local VHF/UHF groundwave carriers.
+
+\section{Wideband single-receiver measurements}\label{sec:wideband}
+Field tests on a single uncalibrated indoor 8-bit RTL2832U receiver with a vertical whip antenna were conducted across timescales from 3~minutes to 21.8~days, benchmarked against a local GPS reference withheld from the solver (Table~\ref{tab:wideband} and Fig.~\ref{fig:convergence}b). Three nested signal tiers were evaluated on the same hardware: strictly natural sky radiation, zero-satellite natural plus opportunistic terrestrial scatter, and uncataloged LEO Doppler arcs combined with diurnal sky layers.
+
+\begin{table}[t]
+  \centering
+  \caption{Single-receiver whole-Earth geolocation on an uncalibrated indoor wideband RTL2832U whip antenna across integration spans and observable tiers.}
+  \label{tab:wideband}
+  \footnotesize
+  \setlength{\tabcolsep}{0pt}
+  \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrr@{}}
+\toprule
+Observable tier & Span & Sample size & MAP (km) & Mean (km) & Hemisphere\\
+\midrule
+Pure natural wideband (A--B--B--A) & $10.4\text{~min}$ & $26$ cycles & $1{,}870$ & $2{,}021$ & True ($1/1$)\\
+Pure natural short windows & $3$--$30\text{~min}$ & $104$ windows & $1{,}870$ (best) & $3{,}725$ ($p_{25}$) & $100.0\%$ ($104/104$)\\
+Pure natural Galactic continuum & $24.0\text{~h}$ & $125$ epochs & -- & $821$ & True\\
+Pure natural Galactic continuum & $7.0\text{~d}$ & $669$ epochs & $550$ & $656$ & $85.2\%$\\
+Pure natural Galactic continuum & $11.4\text{~d}$ & $1{,}096$ epochs & $517$ & $573$ & $70.8\%$\\
+Pure natural Galactic continuum & $15.9\text{~d}$ & $1{,}290$ epochs & $396$ & $364$ & True\\
+Pure natural Galactic continuum & $20.9\text{~d}$ & $1{,}582$ epochs & $473$ & $502$ & $75.0\%$\\
+Zero-satellite all-scatter + Galactic & $21.8\text{~d}$ & $1{,}668$ epochs & $314$ & $695$ & $92.2\%$\\
+Uncataloged L-band LEO Doppler + sky & $24.0\text{~h}$ & $16$ passes & $377$ & $383$ & $98.9\%$\\
+\bottomrule
+  \end{tabular*}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=.96\linewidth]{diurnal_convergence.pdf}
+  \caption{Convergence of terrestrial geolocation with integration span. (a) Hemisphere recall across coordinate-blind global public WebSDRs as a function of integrated 10-minute waves, from a single snapshot ($51.7\%$ balanced) through four waves ($8.3\text{~h}$, $76.9\%$; $80.9\%$ blind holdout) to the 24-hour sweep ($81.8\%$ across 169 stations at $\ge 5$ waves, $90.9\%$ South; $85.9\%$ on the 134-station blind holdout). (b) Single-receiver pure-natural Galactic synchrotron convergence over $1$--$20.9$~days on an indoor wideband RTL2832U whip, compared with the 24-hour uncataloged LEO Doppler fix ($377\text{~km}$) and the 21.8-day zero-satellite all-scatter fix ($314\text{~km}$).}
+  \label{fig:convergence}
+\end{figure}
+
+In the strictly pure-natural Galactic continuum campaign ($15\text{-min}$ cadence across $28.4$--$446.5\text{~MHz}$), whole-Earth error decreased from $821\text{~km}$ after one sidereal rotation to $550\text{~km}$ MAP at $7.0\text{~d}$, $517\text{~km}$ at $11.4\text{~d}$, and $364\text{~km}$ posterior mean ($396\text{~km}$ MAP) at $15.9\text{~d}$, remaining at $473\text{~km}$ MAP ($502\text{~km}$ mean) across $20.9\text{~d}$ ($1{,}582$ epochs spanning five hardware sessions). Admitting unmapped meteor diffusion, passive skywave terminator Doppler and $1090\text{~MHz}$ diurnal occupancy on the retired $21.8\text{-day}$ ($524.1\text{~h}$, $1{,}668\text{-epoch}$) archive reduced the zero-satellite MAP error to $314\text{~km}$ at $92.2\%$ hemisphere probability, surpassing the $377\text{~km}$ MAP ($383\text{~km}$ mean, $98.9\%$ hemisphere) obtained in $24\text{~h}$ from $16$ uncataloged L-band LEO Doppler passes.
+
+At short integration times on the same wideband whip, positive-prior Variable Projection over $49$--$151.5\text{~MHz}$ Dicke slopes and fixed-pair $31.3 - 28.4\text{~MHz}$ cosmic riometer drift recovered the true hemisphere in all $103$ archival $3$, $5$, $10$ and $30\text{-minute}$ windows. A dedicated live $10.4\text{-minute}$ ($26\text{-cycle}$) wideband A--B--B--A burst likewise solved in the true hemisphere at $1{,}870\text{~km}$ MAP ($2{,}021\text{~km}$ mean) with a longitude error of $1.97^\circ$, bringing short-window wideband hemisphere recovery to $104$ of $104$ trials.
+
+\section{Planetary WebSDR experiments}\label{sec:websdr}
+To test pure-natural geolocation across diverse antennas, latitudes and local interference environments without researcher-controlled hardware, coordinate-blind surveys were harvested across open public HF/VLF KiwiSDRs ($0.8\text{~kHz}$--$29\text{~MHz}$) and VHF/UHF SpyServers worldwide. In total, $1{,}079$ single-burst captures ($309$ at $3\text{~min}$, $146$ at $5\text{~min}$, and $624$ at $10\text{~min}$ across four overnight UTC waves spanning $00{:}00$--$09{:}26\text{~UTC}$) and a dedicated $24.0\text{-hour}$ nine-wave diurnal sweep ($1{,}464$ ten-minute captures spaced every $2.67\text{~h} = 40^\circ$ of Earth rotation across $248$ unique stations, with $1{,}455$ runs completing the full $600\text{~s}$) were collected. All trajectory weights in Section~\ref{sec:diurnal} were tuned exclusively on a fixed $42$-station development subset from the first $10$-minute wave, leaving $59$ of $86$ four-wave stations and $134$ of $169$ twenty-four-hour stations ($\ge 5$ waves) as untouched blind holdouts.
+
+Because public receivers cluster more heavily in Europe and North America than in the Southern Hemisphere (Fig.~\ref{fig:global}a), raw hemisphere accuracy is sensitive to Northern-leaning priors. We therefore evaluate class-balanced accuracy $\mathrm{Acc}_{\mathrm{bal}} = \frac{1}{2}(\mathrm{TPR}_{\mathrm{N}} + \mathrm{TPR}_{\mathrm{S}})$, one-sided Fisher exact tests on the $2\times 2$ hemisphere contingency table, and $20{,}000$-trial label-permutation tests that randomly permute the assignment of solved coordinates to true station locations while holding both spatial distributions fixed.
+
+\begin{table}[t]
+  \centering
+  \caption{Multi-wave diurnal trajectory convergence across the 86 public WebSDRs recorded in all four overnight 10-minute waves ($00{:}00$--$08{:}20\text{~UTC}$), plus the 59-station blind holdout and 131-station $\ge 3$-wave set. Geodesic errors are in km.}
+  \label{tab:fourwave}
+  \footnotesize
+  \setlength{\tabcolsep}{0pt}
+  \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrrr@{}}
+\toprule
+Cohort & $n$ & Span (h) & North (\%) & South (\%) & Bal.\ (\%) & Fisher $p$ & Best & $p_{25}$ & MAP med.\\
+\midrule
+1 wave (10 min) & 86 & 0.17 & 70.1 & 33.3 & 51.7 & 0.550 & 1,550 & 6,354 & 8,536\\
+2 waves & 86 & 3.8 & 61.0 & 55.6 & 58.3 & 0.271 & 2,004 & 6,117 & 7,666\\
+3 waves & 86 & 6.1 & 63.6 & 66.7 & 65.2 & 0.082 & 756 & 5,400 & 7,906\\
+4 waves (all) & 86 & 8.3 & 64.9 & 88.9 & 76.9 & 0.0028 & 312 & 2,753 & 7,079\\
+4 waves (blind holdout) & 59 & 8.3 & 61.8 & 100.0 & 80.9 & 0.0278 & 312 & 4,232 & 7,297\\
+$\ge 3$ waves (all) & 131 & 6.1--8.3 & 60.0 & 90.9 & 75.5 & 0.0013 & 312 & 3,472 & 7,669\\
+\bottomrule
+  \end{tabular*}
+\end{table}
+
+\begin{table}[t]
+  \centering
+  \caption{Whole-Earth pure-natural geolocation across the 24-hour nine-wave global WebSDR sweep ($1{,}464$ captures) and the combined 40-hour two-day archive. Geodesic errors are in km.}
+  \label{tab:24h}
+  \footnotesize
+  \setlength{\tabcolsep}{0pt}
+  \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrrrr@{}}
+\toprule
+Cohort & $n$ & North (\%) & South (\%) & Bal.\ (\%) & Fisher $p$ & Best & $p_{10}$ & $p_{25}$ & MAP med. & Perm.\ $z$\\
+\midrule
+24 h, $\ge 5$ waves (all) & 169 & 72.8 & 90.9 & 81.8 & $4.1\times 10^{-5}$ & 180 & 2,032 & 3,609 & 6,651 & $-4.73\sigma$\\
+24 h, $\ge 5$ waves (holdout) & 134 & 71.8 & 100.0 & 85.9 & 0.025 & 494 & 2,166 & 3,952 & 6,861 & $-2.51\sigma$\\
+24 h, $\ge 7$ waves (all) & 123 & 69.9 & 90.0 & 80.0 & $3.1\times 10^{-4}$ & 180 & 2,318 & 3,636 & 6,651 & $-4.31\sigma$\\
+24 h, $\ge 7$ waves (holdout) & 91 & 68.2 & 100.0 & 84.1 & 0.037 & 494 & 2,732 & 4,027 & 6,825 & $-2.75\sigma$\\
+24 h, all 9 waves (all) & 52 & 66.0 & 80.0 & 73.0 & 0.066 & 180 & 1,807 & 3,895 & 6,754 & $-2.44\sigma$\\
+24 h, all 9 waves (holdout) & 42 & 61.5 & 100.0 & 80.8 & 0.071 & 494 & 3,083 & 4,761 & 7,204 & $-1.93\sigma$\\
+40 h, $10$--$13$ waves (all) & 112 & 72.5 & 60.0 & 66.3 & 0.042 & 694 & 2,114 & 3,423 & 6,410 & $-2.03\sigma$\\
+\bottomrule
+  \end{tabular*}
+\end{table}
+
+Table~\ref{tab:fourwave} tracks the exact same $86$ stations across $1$, $2$, $3$ and $4$ overnight waves. A single 10-minute capture sits at $51.7\%$ balanced accuracy ($3/9$ South) and $6{,}354\text{~km}$ $p_{25}$ error. Integrating four 10-minute bursts across $8.3\text{~h}$ lifts Southern recall to $88.9\%$ ($8/9$, balanced accuracy $76.9\%$, Fisher $p = 0.0028$; $100.0\%$ South and $80.9\%$ balanced on the $59$-station blind holdout), cuts $p_{25}$ error by $57\%$ to $2{,}753\text{~km}$, and increases the number of stations solved within $2{,}500\text{~km}$ ninefold from $2$ to $18$ (led by $312\text{~km}$ in Germany and $447\text{~km}$ MAP in Kentucky).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=.98\linewidth]{global_websdr.pdf}
+  \caption{Coordinate-blind 24-hour global WebSDR survey. (a) True geographic distribution of the $169$ uncontrolled public WebSDR stations recorded in at least five waves of the 24-hour sweep, colored by hemisphere recovery ($115/158$ North and $10/11$ South correct; dark rings mark the $25$ stations solved within $2{,}500\text{~km}$). (b) Reduction of whole-Earth geodesic error quantiles with the number of 10-minute waves integrated over $24\text{~h}$ across the $52$ stations present in every wave.}
+  \label{fig:global}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=.96\linewidth]{permutation_cdf.pdf}
+  \caption{Permutation null and empirical error distribution across the $169$ twenty-four-hour public stations ($\ge 5$ waves). (a) Distribution of mean whole-Earth geodesic error across $20{,}000$ random station-label permutations (shuffled mean $8{,}490\text{~km}$), compared with the observed $7{,}444\text{~km}$ mean ($z = -4.73\sigma$, $p = 5\times 10^{-5}$; zero shuffles reach the observed value). (b) Empirical cumulative geodesic error distribution comparing single 10-minute snapshots, 24-hour joint trajectories, and uniform random placement on the sphere.}
+  \label{fig:perm}
+\end{figure}
+
+Across the full 24-hour nine-wave sweep (Table~\ref{tab:24h}, Figs.~\ref{fig:global} and~\ref{fig:perm}), all $169$ stations with $\ge 5$ waves reach $81.8\%$ class-balanced hemisphere accuracy ($115/158$ North, $10/11$ South, Fisher $p = 4.1\times 10^{-5}$) and $85.9\%$ balanced accuracy ($3/3$ South) on the $134$-station blind holdout. None of the $20{,}000$ label permutations reaches the observed $7{,}444\text{~km}$ mean error ($z = -4.73\sigma$, $p = 5\times 10^{-5}$), while the $6{,}651\text{~km}$ MAP median sits $2.56\sigma$ below the shuffled median ($p = 0.0075$) and drops to $6{,}410\text{~km}$ when $10$--$13$ waves are pooled over $40\text{~h}$. Sixty-three of the $169$ stations ($37.3\%$) converge within $5{,}000\text{~km}$, $25$ within $2{,}500\text{~km}$, and $7$ under $1{,}000\text{~km}$, including Nevada ($180\text{~km}$ MAP), blind-holdout Germany ($251\text{~km}$ mean: $51.0^\circ\text{N}, 6.0^\circ\text{E}$ vs.\ $50.54^\circ\text{N}, 9.47^\circ\text{E}$), blind-holdout Finland ($620\text{~km}$), California ($604\text{~km}$ MAP, $750\text{~km}$ mean), a San Diego VHF/UHF SpyServer ($1{,}397\text{~km}$), New Zealand ($2{,}563\text{~km}$), blind-holdout Victoria ($2{,}732\text{~km}$), Canberra ($2{,}775\text{~km}$), and South Africa ($3{,}326\text{~km}$ MAP in $24\text{~h}$, tightening to $905\text{~km}$ at $34.2^\circ\text{S}, 35.5^\circ\text{E}$ across $12$ waves).
+
+Two physical factors govern the remaining spread between the $180$--$2{,}032\text{~km}$ top decile on quiet public receivers (and $364$--$473\text{~km}$ on the wideband indoor whip) and the $6{,}651\text{~km}$ MAP median across all $169$ crowd-hosted WebSDRs. First, public KiwiSDR front-ends cut off at $30\text{~MHz}$, excluding both the transparent $49$--$408\text{~MHz}$ VHF/UHF Galactic synchrotron ladder and the $1420.4\text{~MHz}$ hydrogen line. Second, roughly one third of crowd-hosted internet radios operate behind urban switched-mode power supplies, indoor active loops or single-band filters whose local noise floor clamps $3$--$15\text{~MHz}$ above natural cosmic and sferic temperatures throughout the day. Finally, our empirical campaigns were recorded near December solstice ($\delta_\odot \approx -23.4^\circ$), when North/South daylength asymmetry is maximal; near the equinoxes ($\delta_\odot \approx 0^\circ$), solar daylength approaches $12\text{~h}$ globally and pure-natural hemisphere breaking must rely on the sidereal Milky Way and $21\text{~cm}$ hydrogen layers rather than D-region duty cycle.
+
+\section{Conclusions}
+We have shown that an uncalibrated radio receiver can determine its terrestrial latitude, longitude and hemisphere from universal physical and astronomical constants alone, without satellite navigation messages, orbital catalogs, decoded packet bits or geographic maps. On a wideband indoor whip antenna, passive Galactic synchrotron drift scans converge to $364\text{~km}$ mean ($396\text{~km}$ MAP) error over $15.9\text{~days}$, zero-satellite multi-scatter integration reaches $314\text{~km}$ MAP over $21.8\text{~days}$, and uncataloged coplanar LEO Doppler passes reach $377\text{~km}$ MAP in $24\text{~h}$. Short $3$--$30\text{-minute}$ wideband captures recover the true hemisphere in $104$ of $104$ trials, reaching $1{,}870\text{~km}$ MAP and $1.97^\circ$ longitude error in a live $10.4\text{-minute}$ A--B--B--A burst.
+
+On narrowband receivers limited to $f < 30\text{~MHz}$, single 10-minute snapshots suffer solar-zenith ring conjugacy across the subsolar parallel. Subtracting each frequency channel's cross-wave mean across repeated 10-minute bursts cancels unknown static antenna gain curves and exposes solstice daylength asymmetry, VLF waveguide-trough deepening, tweek cutoff steps and upper-HF sidereal Milky Way drift. Tested blindly across $1{,}464$ ten-minute captures in a 24-hour nine-wave global WebSDR sweep, joint diurnal trajectories reach $81.8\%$ class-balanced North/South accuracy across $169$ stations ($90.9\%$ South, Fisher $p = 4.1\times 10^{-5}$) and $85.9\%$ balanced accuracy on $134$ untouched blind-holdout stations. Mean whole-Earth error lies $4.73\sigma$ below $20{,}000$ station-label permutations, with quiet antennas in North America, Europe and Southern Africa converging below $1{,}000\text{~km}$.
+
+Crowd-hosted receivers whose local switching noise exceeds cosmic sky noise or whose front-ends cut off at $30\text{~MHz}$ exhibit substantially larger median errors ($6{,}651\text{~km}$ MAP) than wideband VHF/UHF receivers ($364$--$473\text{~km}$). Pairing cross-wave diurnal processing with an uncalibrated wideband $28$--$450\text{~MHz}$ front-end combines rapid D-region and VLF solar-time locking with all-season Galactic synchrotron latitude and hemisphere resolution.
+
+\appendix
+\small
+\setlength{\intextsep}{8pt plus 2pt minus 2pt}
+\section{Physical constants and model parameters}\label{sec:constants}
+Table~\ref{tab:params} lists the physical, geodetic, astronomical and ionospheric parameters held fixed across all calculations. No empirical station coordinates, political or coastal masks, broadcast allocations or utility-grid maps appear anywhere in the model.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Universal physical, geodetic, astronomical and radiative-transfer parameters used by the solver.}
+  \label{tab:params}
+  \footnotesize
+  \setlength{\tabcolsep}{0pt}
+  \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lll@{}}
+\toprule
+Quantity & Value & Role in estimator\\
+\midrule
+Speed of light $c$ & $299{,}792{,}458\text{~m\,s}^{-1}$ & Doppler, waveguide cutoffs, H\,\textsc{i} velocity\\
+Gravitational parameter $GM_\oplus$ & $3.986004418\times 10^{14}\text{~m}^3\text{\,s}^{-2}$ & Keplerian mean motion and secular rates\\
+Sidereal rotation rate $\Omega_\oplus$ & $7.2921150\times 10^{-5}\text{~rad\,s}^{-1}$ & GMST, chord latitude, rotating Doppler\\
+WGS84 ellipsoid $a$, $f$ & $6378137.0\text{~m}$, $1/298.257223563$ & Geodetic ECEF and geodesic arc length\\
+Zonal harmonics $J_2$, $J_3$ & $1.08263\times 10^{-3}$, $-2.53266\times 10^{-6}$ & Nodal precession, frozen-perigee hemisphere\\
+H\,\textsc{i} rest frequency $\nu_{\mathrm{HI}}$ & $1420.40575177\text{~MHz}$ & Barycentric and Galactic rotation Doppler\\
+Synchrotron spectral index $\beta$ & $2.50$--$2.58$ ($320$-node Fibonacci sphere) & $25.6$--$408\text{~MHz}$ antenna-temperature map\\
+Ionospheric scale heights & $h_{\mathrm{F2}} = 290$, $H = 55$, $h_{\mathrm{EUV}} = 160\text{~km}$ & Spherical Chapman MUF, recombination lag\\
+Waveguide reflection heights & $71$--$76\text{~km}$ (day), $81\text{~km}$ (night) & Dispersive VLF tweek cutoff $f_{c1} = c/(2h)$\\
+\bottomrule
+  \end{tabular*}
+\end{table}
+
+\section{Numerical methods}\label{sec:methods}
+\paragraph{Spectral floor and Kurtosis.} Wideband RTL2832U Dicke channels are sampled at $2.048\text{~MS\,s}^{-1}$ ($1.1\text{~s}$ dwell per frequency step, $1024$-point Hann-windowed FFT frames) and gated at $\lvert\mathrm{SK}(k)\rvert \le 0.20$. Public KiwiSDR streams are sampled in $10\text{~kHz}$ complex IQ passbands ($\approx 12\text{~kS\,s}^{-1}$) across $20$ consecutive $30\text{~s}$ cycles per $10$-minute capture ($8.0\text{~s}$ on $0.8$--$9.6\text{~kHz}$ VLF plus four persistent Dicke anchors at $4.99, 10.02, 16.85, 25.61\text{~MHz}$ and rotating pairs across $3.52, 6.78, 13.385, 21.48, 28.95\text{~MHz}$, $128$-bin FFTs), taking the fifth percentile $q_{05}$ and Spectral-Kurtosis Gaussian median to reject narrowband carriers and sferic clicks.
+
+\paragraph{Galactic map and session regression.} The diffuse Galactic sky is represented analytically on a $320$-node Fibonacci sphere parameterized by J2000 Galactic coordinates $(l,b)$ (disk scale heights, inner bulge, North Polar Spur and Cygnus/Cassiopeia/Vela/Centaurus complexes calibrated to the $408\text{~MHz}$ synchrotron topology~\cite{haslam,gsm}) and convolved with an upper-hemisphere monopole beam $B(z) = \cos z\,(1.35 - 0.55\cos^2 z)$ ($\cos z > 0.05$) over a $72$-slot local-sidereal-time table at each latitude. Multi-session Huber IRLS uses tuning constant $1.345$ over six iterations after $3.2\text{-MAD}$ reference gating.
+
+\paragraph{Waveguide tweeks and Doppler folding.} Individual VLF lightning strokes are detected on sub-millisecond Hilbert envelopes; $35\text{~ms}$ post-stroke spectrograms are matched over $f_{c1} \in [1715, 2160]\text{~Hz}$ and propagation distances $d \in [600, 6500]\text{~km}$ ($m=1,2$), rejecting peaks within $\pm 9.5\text{~Hz}$ of any multiple of $50$ or $60\text{~Hz}$ and requiring $z \ge 4.2\sigma$. Satellite bursts extracted above $13.5$--$16.0\text{~dB}$ carrier-to-noise are grouped into FDMA tracks and folded via seventh-order polynomial RANSAC ratios before bounded Gauss--Newton variable projection with soft-L1 loss.
+
+\paragraph{Grid inference and permutation tests.} Fast-natural and multi-wave diurnal log-likelihoods are evaluated on a $161\times 360$ grid ($\phi \in [-80^\circ, 80^\circ]$ at $1^\circ$ spacing, $\lambda \in [-180^\circ, 179^\circ]$ at $1^\circ$ spacing) using declination-keyed sub-cell longitudinal ring shifting of the spherical Chapman MUF grid, then bilinearly interpolated onto the global $641\times 1440$ ($0.25^\circ\times 0.25^\circ$) posterior grid weighted by solid-angle prior $\cos\phi$. Hemisphere probabilities integrate $\cos\phi\,\exp[\ell(\phi,\lambda)]$ over $\phi \ge 0$ versus $\phi < 0$, and the winning hemisphere's local basin ($\lvert\Delta\phi\rvert \le 25^\circ$, $\lvert\Delta\lambda\rvert \le 45^\circ$ around its MAP peak) yields the posterior mean coordinate so that conjugate-hemisphere sidelobes do not pull fixes toward the equator. Label-permutation $p$-values use $B = 20{,}000$ independent uniform permutations $\pi_b \in S_n$ with $(1 + \#\{b : \bar{d}(\pi_b) \le \bar{d}_{\mathrm{obs}}\})/(B + 1)$.
+
+\paragraph{Convergence and sensitivity.} Halving the resolution of the global posterior grid from $0.25^\circ$ ($641\times 1440$) to $0.50^\circ$ ($321\times 720$) shifts the $11.4\text{-day}$ Galactic synchrotron MAP fix by $13.5\text{~km}$ and changes the hemisphere probability by $0.0008$. Evaluating the spherical Chapman MUF grid by longitudinal ring shifting within $0.0012\text{~rad}$ declination slots rather than recomputing the full grid at every burst timestamp changes the $169\text{-station}$ $24\text{-hour}$ mean geodesic error by less than $1.5\text{~km}$ while reducing multi-wave evaluation time by an order of magnitude. Widening the prior standard deviation $\sigma_{b,f}$ in Eq.~(\ref{eq:varpro}) by $20\%$ changes hemisphere classification on the $27\text{-station}$ four-wave development cohort by one station and shifts its mean error by $331\text{~km}$, whereas removing the positive-amplitude prior penalty $(b_f - b_{0,f})^2$ altogether increases median error by more than $2{,}500\text{~km}$ by allowing noise-clamped channels to fit vanishing modulation amplitudes near the winter and summer poles.
+
+\clearpage
+\enlargethispage{2\baselineskip}
+
+\begin{thebibliography}{99}
+\setlength{\itemsep}{1.6pt}
+\setlength{\parskip}{0pt}
+\footnotesize
+\bibitem{guier} W. H. Guier and G. C. Weiffenbach, Theoretical analysis of Doppler radio signals from earth satellites. \emph{Nature} \textbf{181}, 1525--1526 (1958).
+\bibitem{khalife} J. J. Khalife and Z. M. Kassas, Receiver design for Doppler positioning with LEO satellites. In \href{https://doi.org/10.1109/ICASSP.2019.8682554}{\emph{Proc. IEEE ICASSP}, 5506--5510 (2019)}.
+\bibitem{orabi} M. Orabi, J. J. Khalife and Z. M. Kassas, Opportunistic navigation with Doppler measurements from Iridium Next and Orbcomm LEO satellites. In \href{https://doi.org/10.1109/AERO50100.2021.9438454}{\emph{Proc. IEEE Aerospace Conf.}, 1--9 (2021)}.
+\bibitem{haslam} C. G. T. Haslam, C. J. Salter, H. Stoffel and W. E. Wilson, A 408 MHz all-sky continuum survey. II. The atlas of contour maps. \emph{Astron. Astrophys. Suppl. Ser.} \textbf{47}, 1--143 (1982).
+\bibitem{gsm} A. de Oliveira-Costa et al., A model of diffuse Galactic radio emission from 10 MHz to 100 GHz. \href{https://doi.org/10.1111/j.1365-2966.2008.13376.x}{\emph{Mon. Not. R. Astron. Soc.} \textbf{388}, 247--260 (2008)}.
+\bibitem{rogers} A. E. E. Rogers and J. D. Bowman, Spectral index of the diffuse radio background measured from 100 to 200 MHz. \href{https://doi.org/10.1088/0004-6256/136/2/641}{\emph{Astron. J.} \textbf{136}, 641--648 (2008)}.
+\bibitem{mozdzen} T. J. Mozdzen, J. D. Bowman, R. A. Monsalve and A. E. E. Rogers, Improved measurement of the spectral index of the diffuse radio background between 90 and 190 MHz. \href{https://doi.org/10.1093/mnras/stw2696}{\emph{Mon. Not. R. Astron. Soc.} \textbf{464}, 4995--5002 (2017)}.
+\bibitem{dicke} R. H. Dicke, The measurement of thermal radiation at microwave frequencies. \href{https://doi.org/10.1063/1.1770483}{\emph{Rev. Sci. Instrum.} \textbf{17}, 268--275 (1946)}.
+\bibitem{nita} G. M. Nita and D. E. Gary, The generalized spectral kurtosis estimator. \href{https://doi.org/10.1111/j.1745-3933.2010.00882.x}{\emph{Mon. Not. R. Astron. Soc.} \textbf{406}, L60--L64 (2010)}.
+\bibitem{chapman} S. Chapman, The absorption and dissociative or ionizing effect of monochromatic radiation in an atmosphere on a rotating earth. \href{https://doi.org/10.1088/0959-5309/43/1/305}{\emph{Proc. Phys. Soc.} \textbf{43}, 26--45 (1931)}.
+\bibitem{little} C. G. Little and H. Leinbach, The riometer---a device for the continuous measurement of ionospheric absorption. \href{https://doi.org/10.1109/JRPROC.1959.287299}{\emph{Proc. IRE} \textbf{47}, 315--320 (1959)}.
+\bibitem{wait} J. R. Wait, \emph{Electromagnetic Waves in Stratified Media}. Pergamon Press, Oxford (1962).
+\bibitem{ohya} H. Ohya, M. Nishino, Y. Murayama and K. Igarashi, Equivalent electron densities at reflection heights of tweek atmospherics in the low-middle latitude D-region ionosphere. \href{https://doi.org/10.1186/BF03352469}{\emph{Earth Planets Space} \textbf{55}, 627--635 (2003)}.
+\bibitem{ewen} H. I. Ewen and E. M. Purcell, Observation of a line in the galactic radio spectrum: Radiation from galactic hydrogen at 1,420 Mc./sec. \href{https://doi.org/10.1038/168356a0}{\emph{Nature} \textbf{168}, 356 (1951)}.
+\bibitem{greenhow} J. S. Greenhow and E. L. Neufeld, The diffusion of ionized meteor trails in the upper atmosphere. \href{https://doi.org/10.1016/0021-9169(55)90020-9}{\emph{J. Atmos. Terr. Phys.} \textbf{6}, 133--140 (1955)}.
+\bibitem{huber} P. J. Huber, Robust estimation of a location parameter. \href{https://doi.org/10.1214/aoms/1177703732}{\emph{Ann. Math. Stat.} \textbf{35}, 73--101 (1964)}.
+\bibitem{golub} G. H. Golub and V. Pereyra, The differentiation of pseudo-inverses and nonlinear least squares problems whose variables separate. \href{https://doi.org/10.1137/0710036}{\emph{SIAM J. Numer. Anal.} \textbf{10}, 413--432 (1973)}.
+\bibitem{kozai} Y. Kozai, The motion of a close earth satellite. \href{https://doi.org/10.1086/107957}{\emph{Astron. J.} \textbf{64}, 367--377 (1959)}.
+\end{thebibliography}
+\end{document}
