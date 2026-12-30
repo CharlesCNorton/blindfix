@@ -5526,6 +5526,19 @@ def solve_coldstart_nav(
     conjugates.sort(key=lambda m: m["probability"], reverse=True)
     top = conjugates[0]
 
+    t_cal_hpd = 15.0 if "natural_diurnal_sky_trajectory" in stacked_layers else 1.0
+    dens_hpd = np.exp((ll_tot - float(np.max(ll_tot))) / t_cal_hpd)
+    clat_hpd = np.maximum(np.cos(np.radians(lat2)), 1e-4)
+    post_hpd = dens_hpd * clat_hpd
+    post_hpd /= float(np.sum(post_hpd))
+    cell_area_km2 = np.broadcast_to((MEAN_EARTH_R_KM ** 2) * math.radians(dlat_step) * math.radians(dlon_step) * clat_hpd, post_hpd.shape)
+    ord_hpd = np.argsort(dens_hpd.ravel())[::-1]
+    csum_hpd = np.cumsum(post_hpd.ravel()[ord_hpd])
+    carea_hpd = np.cumsum(cell_area_km2.ravel()[ord_hpd])
+    i50_hpd = min(len(ord_hpd) - 1, int(np.searchsorted(csum_hpd, 0.50)))
+    i90_hpd = min(len(ord_hpd) - 1, int(np.searchsorted(csum_hpd, 0.90)))
+    a50_km2, a90_km2 = float(carea_hpd[i50_hpd]), float(carea_hpd[i90_hpd])
+
     return {
         "mode": "COLDSTART_WHOLE_EARTH_NAV",
         "no_satellites": no_satellites,
@@ -5554,6 +5567,13 @@ def solve_coldstart_nav(
         "posterior_mean_lon_deg": top["mean_lon_deg"],
         "uncertainty_1sigma_deg": top["uncertainty_1sigma_deg"],
         "uncertainty_1sigma_km": top["uncertainty_1sigma_km"],
+        "credible_region_hpd": {
+            "dispersion_scale": round(t_cal_hpd, 2),
+            "area_50_km2": round(a50_km2, 1),
+            "equiv_radius_50_km": round(math.sqrt(a50_km2 / math.pi), 1),
+            "area_90_km2": round(a90_km2, 1),
+            "equiv_radius_90_km": round(math.sqrt(a90_km2 / math.pi), 1),
+        },
         "hemisphere_probability": top["probability"],
         "conjugate_solutions": conjugates,
     }
