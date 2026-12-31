@@ -252,6 +252,56 @@ def _extract_archive(archive_path: pathlib.Path, dest_dir: pathlib.Path, max_wav
     return gt, by_nid
 
 
+def _solve_beam_trial(task: tuple[str, float, float, list[dict]]) -> dict:
+    """Evaluate fixed baseline beam versus blind 4-beam marginalization (--beam-model auto) on one Galactic trial."""
+    true_bm, tla, tlo, eps = task
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+        json.dump({"ionosphere_epochs": eps}, tf)
+        tp = tf.name
+    try:
+        s_base = bf.solve_coldstart_nav(tp, no_satellites=True, no_pilot=True, natural_only=True, beam_model="baseline")
+        s_auto = bf.solve_coldstart_nav(tp, no_satellites=True, no_pilot=True, natural_only=True, beam_model="auto")
+    finally:
+        with contextlib_suppress_oserror():
+            os.remove(tp)
+    return {
+        "true_beam": true_bm,
+        "base_map_km": float(bf.geodesic_distance_km(float(s_base["map_lat_deg"]), float(s_base["map_lon_deg"]), tla, tlo)),
+        "auto_map_km": float(bf.geodesic_distance_km(float(s_auto["map_lat_deg"]), float(s_auto["map_lon_deg"]), tla, tlo)),
+        "id_ok": bool(s_auto.get("galactic_beam_model") == true_bm),
+    }
+
+
+def _build_48_beam_tasks() -> list[tuple[str, float, float, list[dict]]]:
+    """Generate 48 multi-latitude multi-band Galactic trials across four canonical upper-hemisphere radiation patterns."""
+    rng = np.random.default_rng(20261231)
+    lats_test = [-52.0, -41.0, -34.6, -25.6, -22.4, -12.0, +13.6, +24.6, +35.0, +40.4, +47.9, +53.1]
+    beam_names = ("baseline", "cosine", "cos2", "monopole_null")
+    tasks: list[tuple[str, float, float, list[dict]]] = []
+    for true_bm in beam_names:
+        lst_g, t_true_all = bf._galactic_synchrotron_sky_map(np.array(lats_test), beam_mode=true_bm)
+        for idx_l, tla in enumerate(lats_test):
+            tlo = float(rng.uniform(-150.0, 150.0))
+            eps = []
+            for k_ep in range(96):
+                tu = 1_735_689_600.0 + k_ep * 900.0
+                lst_obs = (float(bf.j2000_solar_gmst(tu)[0]) + math.radians(tlo)) % (2.0 * math.pi)
+                tg = float(np.interp(lst_obs, lst_g, t_true_all[idx_l], period=2.0 * math.pi))
+                r446 = 60.0 + 0.4 * math.sin(2.0 * math.pi * k_ep / 31.0)
+                f49 = 48.0 + 0.8 * (r446 - 60.0) + 1.6 * math.log1p(0.85 * tg) + float(rng.normal(0.0, 0.045))
+                f151 = 53.0 + 0.8 * (r446 - 60.0) + 0.18 * tg + float(rng.normal(0.0, 0.012))
+                eps.append({
+                    "utc": tu,
+                    "bands": [],
+                    "galactic_dicke": {
+                        "fl_49_db": round(f49, 4), "fl_151_db": round(f151, 4), "fl_446_db": round(r446, 4),
+                        "fl_49_db_gauss_bins": 680, "fl_151_db_gauss_bins": 680, "fl_446_db_gauss_bins": 680,
+                    },
+                })
+            tasks.append((true_bm, tla, tlo, eps))
+    return tasks
+
+
 def _run_hi4pi_21cm_benchmark(npz_path: pathlib.Path) -> list[dict]:
     """Reproduce the 30-site Northern/Southern equinox and solstice 21 cm neutral-hydrogen benchmarks from HI4PI spectra."""
     sites_30 = [
@@ -516,9 +566,36 @@ def main() -> None:
                     with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.workers)) as pool:
                         c21_rows = list(pool.map(_solve_station, c21_tasks))
                     extra_tables["ecallisto_21d_equinox_multisite"] = {
-                        "summary": summarize_cohort(c21_rows, "ecallisto_21d_march_equinox_6sites"),
+                        "summary": summarize_cohort(c21_rows, f"ecallisto_21d_march_equinox_{len(c21_rows)}sites"),
                         "stations": c21_rows,
                     }
+                d_hi_hw = d_obs / "hi21cm_hardware"
+                if (d_hi_hw / "ground_truth_hi21cm_hardware.json").is_file():
+                    gt_h = json.loads((d_hi_hw / "ground_truth_hi21cm_hardware.json").read_text(encoding="utf-8"))["cases"]
+                    hi_hw_rows = []
+                    for cid_h, m_h in sorted(gt_h.items()):
+                        tla_h, tlo_h = float(m_h["true_lat_deg"]), float(m_h["true_lon_deg"])
+                        sol_h = bf.solve_coldstart_nav(str(d_hi_hw / f"{cid_h}.jsonl"), no_satellites=True, no_pilot=True, natural_only=True)
+                        prov_h = bf._build_provenance("locate", argparse.Namespace(ephem=False, tle=None, natural_only=True, no_satellites=True), sol_h)
+                        if prov_h["human_signals_used"] or prov_h["alerts"]:
+                            raise RuntimeError(f"Unexpected human-signal provenance alert on {cid_h}: {prov_h}")
+                        mla_h, mlo_h = float(sol_h["map_lat_deg"]), float(sol_h["map_lon_deg"])
+                        ela_h, elo_h = float(sol_h["posterior_mean_lat_deg"]), float(sol_h["posterior_mean_lon_deg"])
+                        hi_hw_rows.append({
+                            "case_id": cid_h,
+                            "site": m_h["site"],
+                            "true_lat_deg": tla_h,
+                            "true_lon_deg": tlo_h,
+                            "map_lat_deg": mla_h,
+                            "map_lon_deg": mlo_h,
+                            "mean_lat_deg": ela_h,
+                            "mean_lon_deg": elo_h,
+                            "map_err_km": round(float(bf.geodesic_distance_km(mla_h, mlo_h, tla_h, tlo_h)), 1),
+                            "mean_err_km": round(float(bf.geodesic_distance_km(ela_h, elo_h, tla_h, tlo_h)), 1),
+                            "hemi_ok": bool((ela_h >= 0.0) == (tla_h >= 0.0)),
+                            "hemi_prob": round(float(sol_h["hemisphere_probability"]), 4),
+                        })
+                    extra_tables["hi21cm_hardware_multisite"] = hi_hw_rows
                 d_leo = d_obs / "leo_hardware_multisite"
                 if (d_leo / "ground_truth_leo.json").is_file():
                     gt_l = json.loads((d_leo / "ground_truth_leo.json").read_text(encoding="utf-8"))["cases"]
@@ -546,13 +623,28 @@ def main() -> None:
                         }
                         if cmeta.get("has_colocated_sky") and (c_dir / "colocated_sky.jsonl").is_file():
                             sol_ls = bf.solve_coldstart_nav(str(c_dir / "colocated_sky.jsonl"), pfs, no_satellites=False, no_pilot=True, natural_only=False)
-                            ela_ls = float(sol_ls["posterior_mean_lat_deg"])
+                            mla_ls, mlo_ls = float(sol_ls["map_lat_deg"]), float(sol_ls["map_lon_deg"])
+                            ela_ls, elo_ls = float(sol_ls["posterior_mean_lat_deg"]), float(sol_ls["posterior_mean_lon_deg"])
                             entry_l["with_sky_mean_lat_deg"] = ela_ls
+                            entry_l["with_sky_map_err_km"] = round(float(bf.geodesic_distance_km(mla_ls, mlo_ls, tla_l, tlo_l)), 1)
+                            entry_l["with_sky_mean_err_km"] = round(float(bf.geodesic_distance_km(ela_ls, elo_ls, tla_l, tlo_l)), 1)
                             entry_l["with_sky_hemi_ok"] = bool((ela_ls >= 0.0) == (tla_l >= 0.0))
                             entry_l["with_sky_hemi_prob"] = round(float(sol_ls["hemisphere_probability"]), 4)
                         leo_rows.append(entry_l)
                     extra_tables["leo_hardware_multisite"] = leo_rows
                 extra_tables["hi4pi_21cm_equinox_solstice"] = _run_hi4pi_21cm_benchmark(d_obs / "hi4pi_21cm" / "hi4pi_obs_192_sphere.npz")
+                with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.workers)) as pool:
+                    bm_res = list(pool.map(_solve_beam_trial, _build_48_beam_tasks()))
+                bm_summary: dict = {}
+                for bm_k in ("baseline", "cosine", "cos2", "monopole_null"):
+                    sub_b = [x for x in bm_res if x["true_beam"] == bm_k]
+                    bm_summary[bm_k] = {
+                        "fixed_baseline_median_map_km": round(float(np.median([x["base_map_km"] for x in sub_b])), 1),
+                        "blind_auto_median_map_km": round(float(np.median([x["auto_map_km"] for x in sub_b])), 1),
+                        "beam_id_matches": f"{sum(1 for x in sub_b if x['id_ok'])}/{len(sub_b)}",
+                    }
+                bm_summary["overall_beam_id"] = f"{sum(1 for x in bm_res if x['id_ok'])}/{len(bm_res)}"
+                extra_tables["beam_marginalization_48_trials"] = bm_summary
 
     report = {
         "wall_seconds": round(time.time() - t0, 2),

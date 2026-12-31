@@ -2662,8 +2662,14 @@ def _project_pass_nuisance(tk: np.ndarray, diff: np.ndarray, project_drift: bool
     return res
 
 
-def _galactic_synchrotron_sky_map(lats_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+_GAL_SYNCH_CACHE: dict[tuple[int, float, float, str], tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _galactic_synchrotron_sky_map(lats_deg: np.ndarray, beam_mode: str = "baseline") -> tuple[np.ndarray, np.ndarray]:
     """Compute upper-hemisphere Galactic synchrotron antenna temperature curves over a 320-point Fibonacci sphere."""
+    ck = (len(lats_deg), round(float(lats_deg[0]), 4), round(float(lats_deg[-1]), 4), str(beam_mode))
+    if ck in _GAL_SYNCH_CACHE:
+        return _GAL_SYNCH_CACHE[ck]
     n_sky = 320
     idx_s = np.arange(n_sky, dtype=np.float64)
     phi_fib = math.pi * (3.0 - math.sqrt(5.0))
@@ -2702,8 +2708,17 @@ def _galactic_synchrotron_sky_map(lats_deg: np.ndarray) -> tuple[np.ndarray, np.
     clst = np.cos(lst_grid)[None, :, None]
     slst = np.sin(lst_grid)[None, :, None]
     cos_z = clat * (clst * sx_eq[None, None, :] + slst * sy_eq[None, None, :]) + slat * sz_eq[None, None, :]
-    gain_sky = np.where(cos_z > 0.05, cos_z * (1.35 - 0.55 * cos_z * cos_z), 0.0)
+    if beam_mode == "cosine":
+        gain_sky = np.where(cos_z > 0.05, cos_z, 0.0)
+    elif beam_mode == "cos2":
+        gain_sky = np.where(cos_z > 0.05, cos_z * cos_z, 0.0)
+    elif beam_mode in ("monopole_null", "vert_monopole"):
+        sin2_z = np.maximum(0.0, 1.0 - cos_z * cos_z)
+        gain_sky = np.where(cos_z > 0.05, sin2_z * cos_z, 0.0)
+    else:
+        gain_sky = np.where(cos_z > 0.05, cos_z * (1.35 - 0.55 * cos_z * cos_z), 0.0)
     t_ant_map = np.sum(gain_sky * t_sky[None, None, :], axis=2) / (np.sum(gain_sky, axis=2) + 1e-12)
+    _GAL_SYNCH_CACHE[ck] = (lst_grid, t_ant_map)
     return lst_grid, t_ant_map
 
 
@@ -3451,9 +3466,67 @@ def _score_fast_natural_sky_layers(
     if used_short_gr:
         layers_used.append("natural_short_galactic_riometer")
 
-    # Layer FN4: Crystal-free 10-minute 21 cm neutral-hydrogen differential-rotation velocity-profile matching
+    # Layer FN4: Crystal-free 21 cm neutral-hydrogen differential-rotation velocity-profile and multi-epoch shared-LO drift-scan matching
     hi_fast_recs = [(float(ep.get("utc", tm)), ep["hi_21cm_fast"]) for ep in iono_epochs if isinstance(ep.get("hi_21cm_fast"), dict) and len(ep["hi_21cm_fast"].get("v_kms", [])) >= 16]
-    if hi_fast_recs:
+    if len(hi_fast_recs) >= 2:
+        v_grid = np.linspace(-130.0, 130.0, 66)
+        dv_step_hi = float(v_grid[1] - v_grid[0])
+        wing_m_hi = np.abs(v_grid) >= 86.0
+        clean_hi_eps: list[tuple[float, np.ndarray]] = []
+        for tu_hf, hi_obj_m in hi_fast_recs:
+            vo_m = np.asarray(hi_obj_m["v_kms"], dtype=np.float64)
+            ro_m = np.asarray(hi_obj_m["ratio"], dtype=np.float64)
+            if vo_m[0] > vo_m[-1]:
+                vo_m, ro_m = vo_m[::-1], ro_m[::-1]
+            if (float(vo_m[-1]) - float(vo_m[0])) < 150.0:
+                continue
+            og_m = np.interp(v_grid, vo_m, ro_m)
+            og_m = og_m - np.polyval(np.polyfit(v_grid[wing_m_hi], og_m[wing_m_hi], 1), v_grid)
+            sm_m = np.convolve(og_m, np.ones(3, dtype=np.float64) / 3.0, mode="same")
+            nse_m = max(1.0e-6, 1.4826 * float(np.median(np.abs(sm_m[wing_m_hi] - np.median(sm_m[wing_m_hi])))))
+            if (float(np.max(sm_m) - np.median(sm_m)) / nse_m) >= 4.2:
+                oc_m = og_m - float(np.mean(og_m))
+                nrm_m = float(np.linalg.norm(oc_m))
+                if nrm_m > 1.0e-6:
+                    clean_hi_eps.append((tu_hf, oc_m / nrm_m))
+        if clean_hi_eps:
+            if len(clean_hi_eps) > 36:
+                idxs_hi = np.linspace(0, len(clean_hi_eps) - 1, 36).round().astype(int)
+                clean_hi_eps = [clean_hi_eps[int(i_k)] for i_k in idxs_hi]
+            _, p_lsr_map = _galactic_hi_velocity_sky_map(lats, v_grid)
+            v_sun_kms = 20.0 * np.array([
+                math.cos(math.radians(30.0)) * math.cos(math.radians(270.95)),
+                math.cos(math.radians(30.0)) * math.sin(math.radians(270.95)),
+                math.sin(math.radians(30.0)),
+            ])
+            shifts_lo = list(range(-10, 11))
+            ll_per_shift = np.zeros((len(shifts_lo), len(lats), len(lons)), dtype=np.float64)
+            lat_idx_h = np.arange(len(lats))[:, None]
+            for tu_hf, oc_u in clean_hi_eps:
+                gm_hf = float(j2000_solar_gmst(tu_hf)[0])
+                lst_2d_h = (gm_hf + lons_r) % (2.0 * math.pi)
+                j_lst_h = np.floor(lst_2d_h * (72.0 / (2.0 * math.pi))).astype(np.int32) % 72
+                ve_kms = earth_heliocentric_velocity_mps(np.array([tu_hf]))[0] / 1000.0
+                v_tot_h = v_sun_kms + ve_kms
+                vp_kms = clat * (v_tot_h[0] * np.cos(lst_2d_h) + v_tot_h[1] * np.sin(lst_2d_h)) + slat * v_tot_h[2]
+                v_proj_bins = -np.round(vp_kms / dv_step_hi).astype(np.int32)
+                r_table_h = np.zeros((len(lats), 72, 45), dtype=np.float64)
+                for sh_tot in range(-22, 23):
+                    if sh_tot >= 0:
+                        pm_s = np.pad(p_lsr_map[:, :, : len(v_grid) - sh_tot], ((0, 0), (0, 0), (sh_tot, 0)))
+                    else:
+                        pm_s = np.pad(p_lsr_map[:, :, -sh_tot:], ((0, 0), (0, 0), (0, -sh_tot)))
+                    pmc = pm_s - np.mean(pm_s, axis=2, keepdims=True)
+                    r_table_h[:, :, sh_tot + 22] = np.maximum(0.0, np.einsum("lgv,v->lg", pmc, oc_u) / (np.sqrt(np.sum(pmc * pmc, axis=2)) + 1.0e-9))
+                lst_idx_h = np.broadcast_to(j_lst_h, (len(lats), len(lons)))
+                for s_i, sh_lo in enumerate(shifts_lo):
+                    r_2d_h = r_table_h[lat_idx_h, lst_idx_h, np.clip(v_proj_bins + sh_lo + 22, 0, 44)]
+                    ll_per_shift[s_i] += -0.5 * 32.0 * np.log(np.maximum(0.15, 1.0 - r_2d_h * r_2d_h))
+            ll_per_shift /= math.sqrt(float(len(clean_hi_eps)))
+            ll_hi_drift = np.max(ll_per_shift, axis=0)
+            ll_coarse += ll_hi_drift - float(np.max(ll_hi_drift))
+            layers_used.append("natural_hi21cm_velocity_profile")
+    elif hi_fast_recs:
         t_hi_f, hi_obj = hi_fast_recs[-1]
         v_obs = np.asarray(hi_obj["v_kms"], dtype=np.float64)
         r_obs = np.asarray(hi_obj["ratio"], dtype=np.float64)
@@ -4055,6 +4128,7 @@ def solve_coldstart_nav(
     no_pilot: bool = False,
     natural_only: bool = False,
     hi_stack: str | None = None,
+    beam_model: str = "baseline",
 ) -> dict:
     """Solve whole-Earth single-receiver coordinates and hemisphere from orbital and natural sky observables."""
     all_files = list(dict.fromkeys([survey_json, *(passes or [])]))
@@ -4419,6 +4493,11 @@ def solve_coldstart_nav(
                     win_incs_2d.append(float(best_meta_c[3]))
                     sig2_c = max((1.5 if btag_c == "137m" else 3.0) ** 2, min_ss_c / max(1, nt_c - 6))
                     surf_c = np.full((len(lats_g_signed), len(lons)), -200.0, dtype=np.float64)
+                    has_diurnal_nat_sky_co = (
+                        len(iono_epochs) >= 10
+                        and (float(iono_epochs[-1].get("utc", 0.0)) - float(iono_epochs[0].get("utc", 0.0))) >= 3600.0
+                        and any(isinstance(e.get("iris_bands"), list) or isinstance(e.get("vlf"), dict) for e in iono_epochs)
+                    )
                     for li_s, br_opts in enumerate(rows_br):
                         if not br_opts:
                             continue
@@ -4427,7 +4506,11 @@ def solve_coldstart_nav(
                             ll_d = -0.5 * (ss_b - min_ss_c) / sig2_c
                             if ll_d < -60.0:
                                 continue
-                            ll_lt = _sso_ltan_log_prior(tau_c_row + raan_b, btag_c, sharp=False) if (94.0 <= inc_b <= 104.5) else np.zeros_like(tau_c_row)
+                            ll_lt = (
+                                _sso_ltan_log_prior(tau_c_row + raan_b, btag_c, sharp=False)
+                                if (not has_diurnal_nat_sky_co and 94.0 <= inc_b <= 104.5)
+                                else np.zeros_like(tau_c_row)
+                            )
                             row_acc = np.logaddexp(row_acc, ll_d + ll_lt)
                         surf_c[li_s] = row_acc
                     ll_grid_2d += surf_c - float(np.max(surf_c))
@@ -5300,71 +5383,108 @@ def solve_coldstart_nav(
             if len(g_rows) >= 5 and (g_rows[-1][0] - g_rows[0][0]) >= 2700.0:
                 gal_series_cands.append((key_g, low_vhf, g_rows))
 
+    selected_gal_beam = str(beam_model or "baseline").strip().lower()
+    win_gal_beam = selected_gal_beam
     if gal_series_cands:
-        _, t_ant_map = _galactic_synchrotron_sky_map(lats)
-        eval_surfaces: list[tuple[str, bool, float, float, np.ndarray]] = []
-        max_gal_span_s = max((rows[-1][0] - rows[0][0]) for _, _, rows in gal_series_cands)
-        for nm_g, low_vhf, g_ch_rows in gal_series_cands:
-            span_ch_s = g_ch_rows[-1][0] - g_ch_rows[0][0]
-            if len(g_ch_rows) <= 64:
-                gmst_sl = np.array([float(j2000_solar_gmst(tu_g)[0]) % (2.0 * math.pi) for tu_g, _, _ in g_ch_rows], dtype=np.float64)
-                y_gal = np.array([df_g for _, df_g, _ in g_ch_rows], dtype=np.float64)
-                enough_sid = len(g_ch_rows) >= 5 and span_ch_s >= 2700.0
-            else:
-                sid_buckets: dict[int, list[tuple[float, float, float]]] = {}
-                for tu_g, df_g, wt_g in g_ch_rows:
-                    gmst_r_g = float(j2000_solar_gmst(tu_g)[0])
-                    sid_buckets.setdefault(int((math.degrees(gmst_r_g) % 360.0) // 7.5), []).append((gmst_r_g, df_g, wt_g))
-                enough_sid = len(sid_buckets) >= 5
-                gmst_sl = np.array(
-                    [math.atan2(np.mean([math.sin(x[0]) for x in sid_buckets[k]]), np.mean([math.cos(x[0]) for x in sid_buckets[k]])) % (2.0 * math.pi) for k in sorted(sid_buckets)],
-                    dtype=np.float64,
-                )
-                y_gal = np.array(
-                    [_weighted_median_1d(np.array([x[1] for x in sid_buckets[k]], dtype=np.float64), np.array([x[2] for x in sid_buckets[k]], dtype=np.float64)) for k in sorted(sid_buckets)],
-                    dtype=np.float64,
-                )
-            if enough_sid and float(np.max(y_gal) - np.min(y_gal)) >= (0.14 if low_vhf else 0.10):
-                f_idx = ((gmst_sl[:, None] + lons_rad[None, :]) % (2.0 * math.pi)) * (72.0 / (2.0 * math.pi))
-                i0_g = np.floor(f_idx).astype(np.int32) % 72
-                i1_g = (i0_g + 1) % 72
-                fr_g = f_idx - np.floor(f_idx)
-                r_decay = max(0.0, 1.0 - span_ch_s / 61200.0)
-                ll_b = _varpro_2d_surface_ll(
-                    y_gal,
-                    lambda r0, r1, _lv=low_vhf, _i0=i0_g, _i1=i1_g, _fr=fr_g: (
-                        np.log1p(0.85 * ((1.0 - _fr)[None, :, :] * t_ant_map[r0:r1][:, _i0] + _fr[None, :, :] * t_ant_map[r0:r1][:, _i1]))
-                        if _lv
-                        else ((1.0 - _fr)[None, :, :] * t_ant_map[r0:r1][:, _i0] + _fr[None, :, :] * t_ant_map[r0:r1][:, _i1])
-                    ),
-                    len(lats), len(lons), min_sig2=0.015, weight=min(1.0, span_ch_s / 14400.0),
-                    ridge_lam=((0.00035 if low_vhf else 0.0008) * r_decay), max_b=(5.5 if low_vhf else 3.0),
-                )
-                ib_g, jb_g = np.unravel_index(int(np.argmax(ll_b)), ll_b.shape)
-                g_best_b = (1.0 - fr_g[:, jb_g]) * t_ant_map[ib_g, i0_g[:, jb_g]] + fr_g[:, jb_g] * t_ant_map[ib_g, i1_g[:, jb_g]]
-                if low_vhf:
-                    g_best_b = np.log1p(0.85 * g_best_b)
-                yc_b = y_gal - float(np.mean(y_gal))
-                gc_b = g_best_b - float(np.mean(g_best_b))
-                r_corr_b = max(0.05, float(np.dot(yc_b, gc_b) / (math.sqrt(float(np.dot(yc_b, yc_b) * np.dot(gc_b, gc_b))) + 1e-18)))
-                eval_surfaces.append((nm_g, low_vhf, float(lats[ib_g]), float(lons[jb_g]), r_corr_b, ll_b))
+        is_auto_bm = selected_gal_beam == "auto"
+        cand_beams_g = ("baseline", "cosine", "cos2", "monopole_null") if is_auto_bm else (selected_gal_beam,)
+        lats_bm = lats[::4] if is_auto_bm else lats
+        lons_bm = lons[::4] if is_auto_bm else lons
+        lons_rad_bm = lons_rad[::4] if is_auto_bm else lons_rad
+        bm_surfaces: dict[str, tuple[float, np.ndarray]] = {}
+        for bm_g in cand_beams_g:
+            _, t_ant_map = _galactic_synchrotron_sky_map(lats_bm, beam_mode=bm_g)
+            eval_surfaces: list[tuple[str, bool, float, float, float, float, np.ndarray]] = []
+            for nm_g, low_vhf, g_ch_rows in gal_series_cands:
+                span_ch_s = g_ch_rows[-1][0] - g_ch_rows[0][0]
+                if len(g_ch_rows) <= 64:
+                    gmst_sl = np.array([float(j2000_solar_gmst(tu_g)[0]) % (2.0 * math.pi) for tu_g, _, _ in g_ch_rows], dtype=np.float64)
+                    y_gal = np.array([df_g for _, df_g, _ in g_ch_rows], dtype=np.float64)
+                    enough_sid = len(g_ch_rows) >= 5 and span_ch_s >= 2700.0
+                else:
+                    sid_buckets: dict[int, list[tuple[float, float, float]]] = {}
+                    for tu_g, df_g, wt_g in g_ch_rows:
+                        gmst_r_g = float(j2000_solar_gmst(tu_g)[0])
+                        sid_buckets.setdefault(int((math.degrees(gmst_r_g) % 360.0) // 7.5), []).append((gmst_r_g, df_g, wt_g))
+                    enough_sid = len(sid_buckets) >= 5
+                    gmst_sl = np.array(
+                        [math.atan2(np.mean([math.sin(x[0]) for x in sid_buckets[k]]), np.mean([math.cos(x[0]) for x in sid_buckets[k]])) % (2.0 * math.pi) for k in sorted(sid_buckets)],
+                        dtype=np.float64,
+                    )
+                    y_gal = np.array(
+                        [_weighted_median_1d(np.array([x[1] for x in sid_buckets[k]], dtype=np.float64), np.array([x[2] for x in sid_buckets[k]], dtype=np.float64)) for k in sorted(sid_buckets)],
+                        dtype=np.float64,
+                    )
+                if enough_sid and float(np.max(y_gal) - np.min(y_gal)) >= (0.14 if low_vhf else 0.10):
+                    f_idx = ((gmst_sl[:, None] + lons_rad_bm[None, :]) % (2.0 * math.pi)) * (72.0 / (2.0 * math.pi))
+                    i0_g = np.floor(f_idx).astype(np.int32) % 72
+                    i1_g = (i0_g + 1) % 72
+                    fr_g = f_idx - np.floor(f_idx)
+                    r_decay = max(0.0, 1.0 - span_ch_s / 61200.0)
+                    ll_b = _varpro_2d_surface_ll(
+                        y_gal,
+                        lambda r0, r1, _lv=low_vhf, _i0=i0_g, _i1=i1_g, _fr=fr_g, _tm=t_ant_map: (
+                            np.log1p(0.85 * ((1.0 - _fr)[None, :, :] * _tm[r0:r1][:, _i0] + _fr[None, :, :] * _tm[r0:r1][:, _i1]))
+                            if _lv
+                            else ((1.0 - _fr)[None, :, :] * _tm[r0:r1][:, _i0] + _fr[None, :, :] * _tm[r0:r1][:, _i1])
+                        ),
+                        len(lats_bm), len(lons_bm), min_sig2=0.015, weight=min(1.0, span_ch_s / 14400.0),
+                        ridge_lam=((0.00035 if low_vhf else 0.0008) * r_decay), max_b=(5.5 if low_vhf else 3.0),
+                    )
+                    ib_g, jb_g = np.unravel_index(int(np.argmax(ll_b)), ll_b.shape)
+                    g_best_b = (1.0 - fr_g[:, jb_g]) * t_ant_map[ib_g, i0_g[:, jb_g]] + fr_g[:, jb_g] * t_ant_map[ib_g, i1_g[:, jb_g]]
+                    if low_vhf:
+                        g_best_b = np.log1p(0.85 * g_best_b)
+                    yc_b = y_gal - float(np.mean(y_gal))
+                    gc_b = g_best_b - float(np.mean(g_best_b))
+                    r_corr_b = max(0.05, float(np.dot(yc_b, gc_b) / (math.sqrt(float(np.dot(yc_b, yc_b) * np.dot(gc_b, gc_b))) + 1e-18)))
+                    eval_surfaces.append((nm_g, low_vhf, float(lats_bm[ib_g]), float(lons_bm[jb_g]), r_corr_b, max(3.0, float(len(y_gal)) - 3.0), ll_b))
 
-        if eval_surfaces:
-            k_ev = len(eval_surfaces)
-            r_fit_g = np.array([e_s[4] for e_s in eval_surfaces], dtype=np.float64)
-            if k_ev >= 3:
-                aff_g = np.array([
-                    sum(math.exp(-0.5 * (float(geodesic_distance_km(eval_surfaces[i_e][2], eval_surfaces[i_e][3], eval_surfaces[j_e][2], eval_surfaces[j_e][3])) / 2800.0) ** 2) for j_e in range(k_ev) if j_e != i_e)
-                    for i_e in range(k_ev)
-                ], dtype=np.float64)
-                w_raw_g = (aff_g * aff_g * r_fit_g) if float(np.max(aff_g)) >= 0.12 else r_fit_g
+            if eval_surfaces:
+                k_ev = len(eval_surfaces)
+                r_fit_g = np.array([e_s[4] for e_s in eval_surfaces], dtype=np.float64)
+                if k_ev >= 3:
+                    aff_g = np.array([
+                        sum(math.exp(-0.5 * (float(geodesic_distance_km(eval_surfaces[i_e][2], eval_surfaces[i_e][3], eval_surfaces[j_e][2], eval_surfaces[j_e][3])) / 2800.0) ** 2) for j_e in range(k_ev) if j_e != i_e)
+                        for i_e in range(k_ev)
+                    ], dtype=np.float64)
+                    w_raw_g = (aff_g * aff_g * r_fit_g) if float(np.max(aff_g)) >= 0.12 else r_fit_g
+                else:
+                    w_raw_g = r_fit_g
+                w_vec_g = w_raw_g / math.sqrt(float(np.sum(w_raw_g * w_raw_g)) + 1e-18)
+                scale_gal = 1.0 if len(valid_passes) < 2 else 0.5
+                ll_bm_2d = np.zeros((len(lats_bm), len(lons_bm)), dtype=np.float64)
+                for w_ch, (_, _, _, _, _, _, ll_b) in zip(w_vec_g, eval_surfaces):
+                    if float(w_ch) > 1e-4:
+                        ll_bm_2d += (scale_gal * float(w_ch)) * ll_b
+                mean_lp_raw = sum(-0.5 * dof_c * math.log(max(0.04, 1.0 - min(0.995, r_c * r_c))) for _, _, _, _, r_c, dof_c, _ in eval_surfaces) / float(k_ev)
+                if k_ev >= 3:
+                    coh_bm = 0.35 + 0.65 * (float(np.mean(aff_g)) / float(k_ev - 1))
+                elif k_ev == 2:
+                    d01_km = float(geodesic_distance_km(eval_surfaces[0][2], eval_surfaces[0][3], eval_surfaces[1][2], eval_surfaces[1][3]))
+                    coh_bm = 0.45 + 0.55 * math.exp(-0.5 * (d01_km / 2800.0) ** 2)
+                else:
+                    coh_bm = 1.0
+                bm_surfaces[bm_g] = (coh_bm * mean_lp_raw, ll_bm_2d)
+
+        if bm_surfaces:
+            win_gal_beam = max(bm_surfaces, key=lambda k_bm: bm_surfaces[k_bm][0])
+            if len(bm_surfaces) == 1:
+                ll_gal_raw = bm_surfaces[win_gal_beam][1]
             else:
-                w_raw_g = r_fit_g
-            w_vec_g = w_raw_g / math.sqrt(float(np.sum(w_raw_g * w_raw_g)) + 1e-18)
-            scale_gal = 1.0 if len(valid_passes) < 2 else 0.5
-            for w_ch, (_, _, _, _, _, ll_b) in zip(w_vec_g, eval_surfaces):
-                if float(w_ch) > 1e-4:
-                    ll_gal_2d += (scale_gal * float(w_ch)) * ll_b
+                lp_max = max(v_bm[0] for v_bm in bm_surfaces.values())
+                scale_gal_m = 1.0 if len(valid_passes) < 2 else 0.5
+                ll_marg_g = np.full((len(lats_bm), len(lons_bm)), -1.0e9, dtype=np.float64)
+                for lprof_b, ll_b_2d in bm_surfaces.values():
+                    ll_marg_g = np.logaddexp(ll_marg_g, (ll_b_2d - float(np.max(ll_b_2d))) + scale_gal_m * (lprof_b - lp_max))
+                ll_gal_raw = ll_marg_g - float(np.max(ll_marg_g))
+            if is_auto_bm:
+                ll_g_li = np.column_stack([np.interp(lats, lats_bm, ll_gal_raw[:, j_b]) for j_b in range(len(lons_bm))])
+                lons_bm_ex = np.append(lons_bm, 180.0)
+                ll_g_ex = np.column_stack([ll_g_li, ll_g_li[:, 0]])
+                ll_gal_2d += np.vstack([np.interp(lons, lons_bm_ex, ll_g_ex[i_b]) for i_b in range(len(lats))])
+            else:
+                ll_gal_2d += ll_gal_raw
             stacked_layers.append("natural_galactic_synchrotron")
 
     # Dispersed VLF lightning sferic waveguide cutoff step likelihood
@@ -5558,6 +5678,7 @@ def solve_coldstart_nav(
         "sso_137m_arcs_inverted": sso_137_inv,
         "sso_arcs_inverted": sso_all_inv,
         "galactic_dicke_epochs": len(gal_eps),
+        "galactic_beam_model": win_gal_beam,
         "diurnal_1090m_epochs": (0 if natural_only else len(p1090_raw)),
         "solar_muf_scale": round(best_s_muf, 3),
         "muf_slope_db_per_hr": (round(muf_slope_db_hr, 3) if muf_slope_db_hr is not None else None),
@@ -5726,10 +5847,11 @@ def solve_locate(args: argparse.Namespace) -> dict:
     nat_only = bool(getattr(args, "natural_only", False))
 
     hi_stack_arg = getattr(args, "hi_stack", None)
+    beam_model_arg = str(getattr(args, "beam_model", "baseline") or "baseline")
 
     if getattr(args, "claimed_lat", None) is not None and getattr(args, "claimed_lon", None) is not None:
         c_lat, c_lon = float(args.claimed_lat), float(args.claimed_lon)
-        sol_pos = solve_coldstart_nav(survey_json, passes, no_satellites=no_sats, no_pilot=no_pilot, natural_only=nat_only, hi_stack=hi_stack_arg)
+        sol_pos = solve_coldstart_nav(survey_json, passes, no_satellites=no_sats, no_pilot=no_pilot, natural_only=nat_only, hi_stack=hi_stack_arg, beam_model=beam_model_arg)
         sol_clk = solve_blackout_clock(survey_json, c_lat, c_lon, passes, no_satellites=no_sats, natural_only=nat_only)
         phys_lat, phys_lon = float(sol_pos["map_lat_deg"]), float(sol_pos["map_lon_deg"])
         clk_off_s = float(sol_clk["map_clock_offset_seconds"])
@@ -5755,7 +5877,7 @@ def solve_locate(args: argparse.Namespace) -> dict:
             natural_only=nat_only,
         )
 
-    return solve_coldstart_nav(survey_json, passes, no_satellites=no_sats, no_pilot=no_pilot, natural_only=nat_only, hi_stack=hi_stack_arg)
+    return solve_coldstart_nav(survey_json, passes, no_satellites=no_sats, no_pilot=no_pilot, natural_only=nat_only, hi_stack=hi_stack_arg, beam_model=beam_model_arg)
 
 
 def solve_origin(args: argparse.Namespace) -> dict:
@@ -11417,6 +11539,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lc.add_argument("--no-satellites", action="store_true")
     p_lc.add_argument("--no-pilot", action="store_true")
     p_lc.add_argument("--natural-only", action="store_true")
+    p_lc.add_argument("--beam-model", default="baseline", choices=["baseline", "cosine", "cos2", "monopole_null", "auto"], help="Galactic upper-hemisphere antenna beam pattern or profile-likelihood marginalization (default: baseline)")
     p_lc.set_defaults(func=solve_locate)
 
     p_or = sub.add_parser("origin", help="[CORE] Classify and locate an orbital, airborne, sidereal, stationary, or OTH skywave emitter, or invert burst orbits.")
