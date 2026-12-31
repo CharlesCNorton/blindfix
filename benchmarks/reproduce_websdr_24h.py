@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Reproduce the 24-hour nine-wave global WebSDR and prospective double-blind wideband/Southern benchmarks."""
+"""Reproduce the global WebSDR (Tables 4-6), four-season e-CALLISTO equinox/solstice, and HI4PI 21 cm benchmarks."""
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import datetime
+import importlib.util
 import json
 import math
 import os
@@ -43,6 +45,16 @@ def _fisher_one_sided_greater(a: int, b: int, c: int, d: int) -> float:
     return min(1.0, p_sum)
 
 
+class contextlib_suppress_oserror:
+    """Context manager suppressing OSError on temporary file cleanup."""
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, exc_type, _exc, _tb) -> bool:
+        return exc_type is not None and issubclass(exc_type, OSError)
+
+
 def _solve_station(task: tuple[str, dict, list[str]]) -> dict:
     """Run blindfix pure-natural whole-Earth geolocation on one station's concatenated multi-wave captures."""
     nid, meta, wave_paths = task
@@ -65,7 +77,7 @@ def _solve_station(task: tuple[str, dict, list[str]]) -> dict:
     return {
         "station_id": nid,
         "kind": str(meta.get("kind", "kiwi")),
-        "in_dev_42": bool(meta["in_dev_42"]),
+        "in_dev_42": bool(meta.get("in_dev_42", False)),
         "waves": len(wave_paths),
         "true_lat_deg": tla,
         "true_lon_deg": tlo,
@@ -78,18 +90,91 @@ def _solve_station(task: tuple[str, dict, list[str]]) -> dict:
     }
 
 
-class contextlib_suppress_oserror:
-    """Context manager suppressing OSError on temporary file cleanup."""
+def _solve_splithalf(task: tuple[dict, list[str]]) -> dict:
+    """Compute coordinate-free odd/even wave split-half jackknife self-consistency for one station."""
+    row, wave_paths = task
+    halves = []
+    for sub_p in (wave_paths[0::2], wave_paths[1::2]):
+        lines = [ln for wp in sub_p for ln in pathlib.Path(wp).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+            tf.write("\n".join(lines) + "\n")
+            tp = tf.name
+        try:
+            s = bf.solve_coldstart_nav(tp, no_satellites=True, no_pilot=True, natural_only=True)
+        finally:
+            with contextlib_suppress_oserror():
+                os.remove(tp)
+        halves.append((float(s["posterior_mean_lat_deg"]), float(s["posterior_mean_lon_deg"])))
+    (la1, lo1), (la2, lo2) = halves
+    d_split = float(bf.geodesic_distance_km(la1, lo1, la2, lo2))
+    hemi_agree = bool((la1 >= 0.0) == (la2 >= 0.0))
+    return {**row, "split_half_discrepancy_km": round(d_split, 1), "split_half_hemi_agree": hemi_agree}
 
-    def __enter__(self) -> None:
+
+_ABLAT_CACHE: dict[str, object] = {}
+
+
+def _solve_ablation_station(task: tuple[str, dict, list[str], str, str]) -> dict | None:
+    """Evaluate one Table 6 observable-ablation or untuned unit-weight variant on one station."""
+    nid, meta, wave_paths, mode, mod_path = task
+    if mod_path not in _ABLAT_CACHE:
+        sp = importlib.util.spec_from_file_location(f"bf_{mode}", mod_path)
+        assert sp is not None and sp.loader is not None
+        m = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        _ABLAT_CACHE[mod_path] = m
+    mod = _ABLAT_CACHE[mod_path]
+    tla, tlo = float(meta["true_lat_deg"]), float(meta["true_lon_deg"])
+    use_paths = [wave_paths[0]] if mode == "single_10min_burst" else wave_paths
+    out_lines = []
+    for wp in use_paths:
+        for ln in pathlib.Path(wp).read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            rec = json.loads(ln)
+            if mode == "hf_dicke_only":
+                rec.pop("vlf", None)
+                rec.pop("vlf_tweek", None)
+                rec.pop("gal_ladder", None)
+            elif mode == "vlf_only":
+                rec.pop("iris_bands", None)
+                rec.pop("gal_ladder", None)
+            elif mode == "upper_hf_unref_only":
+                rec.pop("vlf", None)
+                rec.pop("vlf_tweek", None)
+                if isinstance(rec.get("iris_bands"), list):
+                    rec["iris_bands"] = [b for b in rec["iris_bands"] if float(b.get("f_khz", 0.0)) >= 25000.0]
+            out_lines.append(json.dumps(rec, separators=(",", ":")))
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+        tf.write("\n".join(out_lines) + "\n")
+        tp = tf.name
+    try:
+        res = mod.solve_coldstart_nav(tp, no_satellites=True, no_pilot=True, natural_only=True)  # type: ignore[attr-defined]
+    finally:
+        with contextlib_suppress_oserror():
+            os.remove(tp)
+    if not res.get("stacked_layers"):
         return None
-
-    def __exit__(self, exc_type, _exc, _tb) -> bool:
-        return exc_type is not None and issubclass(exc_type, OSError)
+    mla, mlo = float(res["map_lat_deg"]), float(res["map_lon_deg"])
+    ela, elo = float(res["posterior_mean_lat_deg"]), float(res["posterior_mean_lon_deg"])
+    return {
+        "station_id": nid,
+        "in_dev_42": bool(meta.get("in_dev_42", False)),
+        "true_lat_deg": tla,
+        "true_lon_deg": tlo,
+        "map_lat_deg": mla,
+        "map_lon_deg": mlo,
+        "mean_lat_deg": ela,
+        "mean_lon_deg": elo,
+        "map_err_km": round(float(bf.geodesic_distance_km(mla, mlo, tla, tlo)), 1),
+        "mean_err_km": round(float(bf.geodesic_distance_km(ela, elo, tla, tlo)), 1),
+    }
 
 
 def summarize_cohort(rows: list[dict], label: str, n_perm: int = 20000) -> dict:
     """Compute hemisphere recall, Fisher exact p-value, error quantiles, and label-permutation z-score."""
+    if not rows:
+        return {"cohort": label, "n": 0}
     nr = [r for r in rows if r["true_lat_deg"] >= 0.0]
     sr = [r for r in rows if r["true_lat_deg"] < 0.0]
     nok = sum(1 for r in nr if r["mean_lat_deg"] >= 0.0)
@@ -101,7 +186,7 @@ def summarize_cohort(rows: list[dict], label: str, n_perm: int = 20000) -> dict:
     fp = _fisher_one_sided_greater(nok, len(nr) - nok, len(sr) - sok, sok) if (nr and sr) else None
     obs_mean = float(np.mean(mkm))
 
-    out = {
+    out: dict = {
         "cohort": label,
         "n": len(rows),
         "north_recall": f"{nok}/{len(nr)} ({rn:.1f}%)" if nr else "0/0",
@@ -138,8 +223,8 @@ def summarize_cohort(rows: list[dict], label: str, n_perm: int = 20000) -> dict:
     return out
 
 
-def _extract_archive(archive_path: pathlib.Path, dest_dir: pathlib.Path) -> tuple[dict, dict[str, list[str]]]:
-    """Extract a nine-wave benchmark tar.xz archive into dest_dir and index per-station wave JSONL paths."""
+def _extract_archive(archive_path: pathlib.Path, dest_dir: pathlib.Path, max_waves: int = 9) -> tuple[dict, dict[str, list[str]]]:
+    """Extract a multi-wave benchmark tar.xz archive into dest_dir and index per-station wave JSONL paths."""
     with tarfile.open(archive_path, mode="r:xz") as tf:
         try:
             tf.extractall(dest_dir, filter="data")
@@ -148,7 +233,7 @@ def _extract_archive(archive_path: pathlib.Path, dest_dir: pathlib.Path) -> tupl
     gt = json.loads((dest_dir / "stations_ground_truth.json").read_text(encoding="utf-8"))
     stations = gt["stations"]
     by_nid: dict[str, list[str]] = {}
-    for w_idx in range(1, 10):
+    for w_idx in range(1, max_waves + 1):
         wd = dest_dir / f"wave_{w_idx:02d}"
         if wd.is_dir():
             for p in sorted(wd.glob("*.jsonl")):
@@ -157,45 +242,126 @@ def _extract_archive(archive_path: pathlib.Path, dest_dir: pathlib.Path) -> tupl
     return gt, by_nid
 
 
+def _run_hi4pi_21cm_benchmark(npz_path: pathlib.Path) -> list[dict]:
+    """Reproduce the 30-site Northern/Southern equinox and solstice 21 cm neutral-hydrogen benchmarks from HI4PI spectra."""
+    sites_30 = [
+        ("Effelsberg_DE", +50.5248, +6.8836), ("Onsala_SE", +57.3958, +11.9178), ("Dwingeloo_NL", +52.8121, +6.3962),
+        ("Jodrell_UK", +53.2363, -2.3071), ("Nancay_FR", +47.3758, +2.1925), ("Medicina_IT", +44.5205, +11.6469),
+        ("GreenBank_US", +38.4331, -79.8398), ("OwensValley_US", +37.2339, -118.2825), ("HatCreek_US", +40.8178, -121.4733),
+        ("DRAO_CA", +49.3208, -119.6208), ("Arecibo_PR", +18.3442, -66.7528), ("Nobeyama_JP", +35.9442, +138.4722),
+        ("Miyun_CN", +40.5578, +116.9756), ("Gauribidanur_IN", +13.6042, +77.4361), ("Fairbanks_US", +64.8581, -147.8497),
+        ("Parkes_AU", -32.9984, +148.2635), ("MRO_Murchison_AU", -26.7033, +116.6708), ("Hobart_AU", -42.8056, +147.4389),
+        ("Narrabri_AU", -30.3128, +149.5501), ("Warkworth_NZ", -36.4333, +174.6625), ("Awarua_NZ", -46.5290, +168.3797),
+        ("HartRAO_ZA", -25.8897, +27.6854), ("MeerKAT_ZA", -30.7130, +21.4430), ("VillaElisa_AR", -34.8689, -58.1394),
+        ("ALMA_CL", -23.0292, -67.7547), ("Atibaia_BR", -23.1856, -46.5583), ("Cachoeira_BR", -22.6844, -44.9839),
+        ("Mauritius_MU", -20.1397, +57.7219), ("Jicamarca_PE", -11.9514, -76.8744), ("Malang_ID", -7.9489, +112.6599),
+    ]
+    npz = np.load(npz_path)
+    ra_s, dec_s, v_lsr_grid, tb_k = npz["ra_rad"], npz["dec_rad"], npz["v_lsr_kms"], npz["tb_k"]
+    sx, sy, sz = np.cos(dec_s) * np.cos(ra_s), np.cos(dec_s) * np.sin(ra_s), np.sin(dec_s)
+    v_sol = 20000.0 * np.array([
+        math.cos(math.radians(30.0)) * math.cos(math.radians(270.95)),
+        math.cos(math.radians(30.0)) * math.sin(math.radians(270.95)),
+        math.sin(math.radians(30.0)),
+    ])
+    sig_b = math.radians(24.0) / 2.35482
+    v_rx_axis = np.linspace(-160.0, 160.0, 129)
+    sig_t = 125.0 / math.sqrt(11850.0 * 600.0)
+    t_sid = 86164.0905
+
+    summaries = []
+    for label_s, iso_s, seed_s in (
+        ("hi4pi_21cm_14d_december_solstice", "2026-12-21T00:00:00Z", 20261221),
+        ("hi4pi_21cm_14d_march_equinox", "2026-03-20T00:00:00Z", 20260320),
+    ):
+        rng = np.random.default_rng(seed_s)
+        t0_b = float(datetime.datetime.strptime(iso_s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp())
+        rows_s = []
+        for idx_site, (sname, tla, tlo) in enumerate(sites_30):
+            t_site0 = t0_b + (idx_site * 2.75 * 3600.0) % 86400.0
+            lo_off = float(rng.uniform(-10000.0, 10000.0))
+            v_lo_kms = (bf.C_MPS / 1000.0) * (lo_off / bf.HI_REST_HZ)
+            phi_r = math.radians(tla)
+            # Build 10-minute blind horn scan at t_site0 + 14-day sidereal-difference series
+            _ = rng.uniform(-10000.0, 10000.0) if False else 0.0  # keep deterministic draw sequence
+            # Draw initial 10m noise to match single-pass + 14d sequence
+            _ = rng.normal(0.0, sig_t, size=len(v_rx_axis))
+            hi_eps, fast_eps = [], []
+            for d_k in range(14):
+                for sub_h in (0.0, 8.0 * 3600.0):
+                    tk = t_site0 + sub_h + d_k * t_sid
+                    gm = float(bf.j2000_solar_gmst(tk)[0])
+                    lst = gm + math.radians(tlo)
+                    zx, zy, zz = math.cos(phi_r) * math.cos(lst), math.cos(phi_r) * math.sin(lst), math.sin(phi_r)
+                    cz = zx * sx + zy * sy + zz * sz
+                    wb = np.where(cz > 0.15, np.exp(-0.5 * (np.arccos(np.clip(cz, -1.0, 1.0)) / sig_b) ** 2), 0.0)
+                    wb /= float(np.sum(wb))
+                    ve = bf.earth_heliocentric_velocity_mps(np.array([tk]))[0]
+                    v_eq = bf.OMEGA_EARTH * 6378137.0 * math.cos(phi_r)
+                    vr = np.array([-v_eq * math.sin(lst), +v_eq * math.cos(lst), 0.0])
+                    vp_kms = ((v_sol + ve + vr)[0] * sx + (v_sol + ve + vr)[1] * sy + (v_sol + ve + vr)[2] * sz) / 1000.0
+                    ant_tb = np.zeros_like(v_rx_axis)
+                    for ix in np.where(wb > 1e-4)[0]:
+                        ant_tb += wb[ix] * np.interp(v_rx_axis + float(vp_kms[ix]) + v_lo_kms, v_lsr_grid, tb_k[ix], left=0.0, right=0.0)
+                    noisy = ant_tb + rng.normal(0.0, sig_t, size=len(v_rx_axis))
+                    base = float(np.median(noisy[np.abs(v_rx_axis) >= 120.0]))
+                    cln = np.maximum(0.0, noisy - base - 2.2 * sig_t)
+                    vc = float(np.sum(cln * v_rx_axis) / np.sum(cln)) if float(np.sum(cln)) > 1e-6 else float(v_rx_axis[int(np.argmax(noisy))])
+                    hi_eps.append({"t": round(tk, 2), "f_hi_hz": round(bf.HI_REST_HZ * (1.0 - (vc * 1000.0) / bf.C_MPS), 2)})
+                    if d_k == 0 and sub_h == 0.0:
+                        fast_eps.append({"utc": round(tk, 2), "hi_21cm_fast": {"v_kms": [round(float(x), 2) for x in v_rx_axis], "ratio": [round(float(x / 125.0), 6) for x in noisy]}})
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+                json.dump({"ionosphere_epochs": fast_eps, "hi_21cm_epochs": hi_eps}, tf)
+                tp = tf.name
+            try:
+                sol = bf.solve_coldstart_nav(tp, no_satellites=True, no_pilot=True, natural_only=True)
+            finally:
+                with contextlib_suppress_oserror():
+                    os.remove(tp)
+            mla, mlo = float(sol["map_lat_deg"]), float(sol["map_lon_deg"])
+            ela, elo = float(sol["posterior_mean_lat_deg"]), float(sol["posterior_mean_lon_deg"])
+            rows_s.append({
+                "station_id": sname, "true_lat_deg": tla, "true_lon_deg": tlo,
+                "map_lat_deg": mla, "map_lon_deg": mlo, "mean_lat_deg": ela, "mean_lon_deg": elo,
+                "map_err_km": round(float(bf.geodesic_distance_km(mla, mlo, tla, tlo)), 1),
+                "mean_err_km": round(float(bf.geodesic_distance_km(ela, elo, tla, tlo)), 1),
+            })
+        summaries.append(summarize_cohort(rows_s, label_s))
+    return summaries
+
+
 def main() -> None:
-    """Unpack the 24-hour WebSDR benchmark archives and print cohort and pooled benchmark summaries."""
+    """Unpack the benchmark archives and reproduce Table 5 (default) or Tables 4-6 plus e-CALLISTO and HI4PI (--all)."""
     bench_dir = pathlib.Path(__file__).resolve().parent
-    ap = argparse.ArgumentParser(description="Reproduce the 24-hour nine-wave global WebSDR pure-natural benchmarks.")
-    ap.add_argument(
-        "--archive",
-        default=str(bench_dir / "websdr_24h_1464.tar.xz"),
-        help="Path to primary 1,464-capture websdr_24h_1464.tar.xz archive",
-    )
-    ap.add_argument(
-        "--doubleblind-archive",
-        default=str(bench_dir / "websdr_24h_doubleblind_219.tar.xz"),
-        help="Path to prospective double-blind 219-capture websdr_24h_doubleblind_219.tar.xz archive",
-    )
+    ap = argparse.ArgumentParser(description="Reproduce the global WebSDR, e-CALLISTO equinox/solstice, and HI4PI 21 cm benchmarks.")
+    ap.add_argument("--archive", default=str(bench_dir / "websdr_24h_1464.tar.xz"), help="Primary 1,464-capture 24 h archive")
+    ap.add_argument("--doubleblind-archive", default=str(bench_dir / "websdr_24h_doubleblind_219.tar.xz"), help="Prospective 219-capture double-blind 24 h archive")
+    ap.add_argument("--fourwave-archive", default=str(bench_dir / "websdr_4wave_624.tar.xz"), help="Overnight 4-wave 624-capture archive (Table 4 and 40 h cohort)")
+    ap.add_argument("--observatory-archive", default=str(bench_dir / "observatory_equinox_and_hi21cm.tar.xz"), help="Four-season e-CALLISTO and HI4PI 21 cm archive")
+    ap.add_argument("--all", action="store_true", help="Also reproduce Table 4, Table 6 ablations, 40 h cohort, e-CALLISTO 4-season, and HI4PI 21 cm benchmarks")
     ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 4) - 1)), help="Parallel worker processes")
     ap.add_argument("--out", default="", help="Optional path to save full per-station and summary JSON output")
     args = ap.parse_args()
 
     t0 = time.time()
-    with tempfile.TemporaryDirectory(prefix="bf_websdr24_") as td:
+    with tempfile.TemporaryDirectory(prefix="bf_bench_") as td:
         td_p = pathlib.Path(td)
         d1 = td_p / "primary"
         d1.mkdir(parents=True, exist_ok=True)
-        gt1, by_nid1 = _extract_archive(pathlib.Path(args.archive), d1)
+        gt1, by_nid1 = _extract_archive(pathlib.Path(args.archive), d1, max_waves=9)
         stations1 = gt1["stations"]
-
         nids1_ge5 = sorted(k for k, v in by_nid1.items() if len(v) >= 5)
         tasks1 = [(k, stations1[k], by_nid1[k]) for k in nids1_ge5]
 
         db_path = pathlib.Path(args.doubleblind_archive)
-        has_db = db_path.is_file()
         gt2: dict = {}
         by_nid2: dict[str, list[str]] = {}
         stations2: dict = {}
         tasks2: list[tuple[str, dict, list[str]]] = []
-        if has_db:
+        if db_path.is_file():
             d2 = td_p / "doubleblind"
             d2.mkdir(parents=True, exist_ok=True)
-            gt2, by_nid2 = _extract_archive(db_path, d2)
+            gt2, by_nid2 = _extract_archive(db_path, d2, max_waves=9)
             stations2 = gt2["stations"]
             nids2_ge3 = sorted(k for k, v in by_nid2.items() if len(v) >= 3)
             tasks2 = [(k, stations2[k], by_nid2[k]) for k in nids2_ge3]
@@ -204,34 +370,133 @@ def main() -> None:
             rows1_ge5 = list(pool.map(_solve_station, tasks1))
             rows2_ge3 = list(pool.map(_solve_station, tasks2)) if tasks2 else []
 
-    rows1_ge7 = [r for r in rows1_ge5 if r["waves"] >= 7]
-    rows1_9 = [r for r in rows1_ge5 if r["waves"] == 9]
-    cohorts = [
-        summarize_cohort(rows1_ge5, "24h_ge5_waves_all"),
-        summarize_cohort([r for r in rows1_ge5 if not r["in_dev_42"]], "24h_ge5_waves_blind_holdout"),
-        summarize_cohort(rows1_ge7, "24h_ge7_waves_all"),
-        summarize_cohort([r for r in rows1_ge7 if not r["in_dev_42"]], "24h_ge7_waves_blind_holdout"),
-        summarize_cohort(rows1_9, "24h_all9_waves_all"),
-        summarize_cohort([r for r in rows1_9 if not r["in_dev_42"]], "24h_all9_waves_blind_holdout"),
-    ]
-
-    rows2_ge5 = [r for r in rows2_ge3 if r["waves"] >= 5]
-    pooled_ge5: list[dict] = list(rows1_ge5)
-    if rows2_ge3:
-        by_id1 = {r["station_id"]: r for r in rows1_ge5}
-        by_id2 = {r["station_id"]: r for r in rows2_ge5}
-        pooled_ge5 = [
-            (by_id2[k] if (k in by_id2 and (k not in by_id1 or by_id2[k]["waves"] >= by_id1[k]["waves"])) else by_id1[k])
-            for k in sorted(set(by_id1) | set(by_id2))
+        rows1_ge7 = [r for r in rows1_ge5 if r["waves"] >= 7]
+        rows1_9 = [r for r in rows1_ge5 if r["waves"] == 9]
+        cohorts = [
+            summarize_cohort(rows1_ge5, "24h_ge5_waves_all"),
+            summarize_cohort([r for r in rows1_ge5 if not r["in_dev_42"]], "24h_ge5_waves_blind_holdout"),
+            summarize_cohort(rows1_ge7, "24h_ge7_waves_all"),
+            summarize_cohort([r for r in rows1_ge7 if not r["in_dev_42"]], "24h_ge7_waves_blind_holdout"),
+            summarize_cohort(rows1_9, "24h_all9_waves_all"),
+            summarize_cohort([r for r in rows1_9 if not r["in_dev_42"]], "24h_all9_waves_blind_holdout"),
         ]
-        cohorts.extend([
-            summarize_cohort(rows2_ge5, "prospective_doubleblind_24h_ge5_all"),
-            summarize_cohort([r for r in rows2_ge5 if not r["in_dev_42"]], "prospective_doubleblind_24h_ge5_holdout"),
-            summarize_cohort([r for r in rows2_ge5 if r["kind"] != "kiwi"], "prospective_doubleblind_wideband_spyserver_ge5"),
-            summarize_cohort([r for r in rows2_ge3 if r["true_lat_deg"] < 0.0 and not r["in_dev_42"]], "prospective_doubleblind_south_holdout_ge3"),
-            summarize_cohort(pooled_ge5, "pooled_24h_ge5_waves_all"),
-            summarize_cohort([r for r in pooled_ge5 if not r["in_dev_42"]], "pooled_24h_ge5_waves_blind_holdout"),
-        ])
+
+        rows2_ge5 = [r for r in rows2_ge3 if r["waves"] >= 5]
+        pooled_ge5: list[dict] = list(rows1_ge5)
+        pooled_paths: dict[str, list[str]] = {k: by_nid1[k] for k in nids1_ge5}
+        if rows2_ge3:
+            by_id1 = {r["station_id"]: r for r in rows1_ge5}
+            by_id2 = {r["station_id"]: r for r in rows2_ge5}
+            pooled_ge5 = []
+            for k in sorted(set(by_id1) | set(by_id2)):
+                use_2 = k in by_id2 and (k not in by_id1 or by_id2[k]["waves"] >= by_id1[k]["waves"])
+                pooled_ge5.append(by_id2[k] if use_2 else by_id1[k])
+                pooled_paths[k] = by_nid2[k] if use_2 else by_nid1[k]
+            cohorts.extend([
+                summarize_cohort(rows2_ge5, "prospective_doubleblind_24h_ge5_all"),
+                summarize_cohort([r for r in rows2_ge5 if not r["in_dev_42"]], "prospective_doubleblind_24h_ge5_holdout"),
+                summarize_cohort([r for r in rows2_ge5 if r["kind"] != "kiwi"], "prospective_doubleblind_wideband_spyserver_ge5"),
+                summarize_cohort([r for r in rows2_ge3 if r["true_lat_deg"] < 0.0 and not r["in_dev_42"]], "prospective_doubleblind_south_holdout_ge3"),
+                summarize_cohort(pooled_ge5, "pooled_24h_ge5_waves_all"),
+                summarize_cohort([r for r in pooled_ge5 if not r["in_dev_42"]], "pooled_24h_ge5_waves_blind_holdout"),
+            ])
+
+        extra_tables: dict = {}
+        if args.all:
+            # 1) Split-half blind quality self-consistency on pooled 182 stations
+            with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.workers)) as pool:
+                sh_rows = list(pool.map(_solve_splithalf, [(r, pooled_paths[r["station_id"]]) for r in pooled_ge5]))
+            extra_tables["split_half_blind_vetted"] = [
+                summarize_cohort([r for r in sh_rows if r["split_half_hemi_agree"] and r["split_half_discrepancy_km"] <= 3500.0], "pooled_split_half_le_3500km"),
+                summarize_cohort([r for r in sh_rows if (not r["in_dev_42"]) and r["split_half_hemi_agree"] and r["split_half_discrepancy_km"] <= 3500.0], "holdout_split_half_le_3500km"),
+                summarize_cohort([r for r in sh_rows if r["split_half_hemi_agree"] and r["split_half_discrepancy_km"] <= 1800.0], "pooled_split_half_le_1800km"),
+            ]
+
+            # 2) Table 4 (4-wave overnight convergence) and Table 5 40-hour (10-13 waves) cohort
+            fw_path = pathlib.Path(args.fourwave_archive)
+            if fw_path.is_file():
+                d4 = td_p / "fourwave"
+                d4.mkdir(parents=True, exist_ok=True)
+                gt4, by_nid4 = _extract_archive(fw_path, d4, max_waves=4)
+                st4 = gt4["stations"]
+                nids_4w = sorted(k for k, v in by_nid4.items() if len(v) == 4)
+                nids_ge3w = sorted(k for k, v in by_nid4.items() if len(v) >= 3)
+                nids_40h = sorted(k for k in (set(by_nid4) & set(by_nid1)) if len(by_nid4[k]) + len(by_nid1[k]) >= 10)
+                with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.workers)) as pool:
+                    r4_1 = list(pool.map(_solve_station, [(k, st4[k], [by_nid4[k][0]]) for k in nids_4w]))
+                    r4_2 = list(pool.map(_solve_station, [(k, st4[k], by_nid4[k][:2]) for k in nids_4w]))
+                    r4_3 = list(pool.map(_solve_station, [(k, st4[k], by_nid4[k][:3]) for k in nids_4w]))
+                    r4_4 = list(pool.map(_solve_station, [(k, st4[k], by_nid4[k]) for k in nids_4w]))
+                    r4_ge3 = list(pool.map(_solve_station, [(k, st4[k], by_nid4[k]) for k in nids_ge3w]))
+                    r_40h = list(pool.map(_solve_station, [(k, stations1[k], by_nid4[k] + by_nid1[k]) for k in nids_40h]))
+                extra_tables["table4_fourwave"] = [
+                    summarize_cohort(r4_1, "table4_1_wave_10min"),
+                    summarize_cohort(r4_2, "table4_2_waves_3.8h"),
+                    summarize_cohort(r4_3, "table4_3_waves_6.1h"),
+                    summarize_cohort(r4_4, "table4_4_waves_8.3h_all"),
+                    summarize_cohort([r for r in r4_4 if not r["in_dev_42"]], "table4_4_waves_8.3h_blind_holdout"),
+                    summarize_cohort(r4_ge3, "table4_ge3_waves_all"),
+                ]
+                extra_tables["table5_40h_10to13_waves"] = summarize_cohort(r_40h, "40h_10_to_13_waves_all")
+
+            # 3) Table 6 observable decomposition & untuned w = 1 baseline
+            base_src = pathlib.Path(bf.__file__).read_text(encoding="utf-8")
+            ab_dir = td_p / "ablat_mods"
+            ab_dir.mkdir(parents=True, exist_ok=True)
+            ab_defs = {
+                "single_10min_burst": base_src,
+                "vlf_only": base_src,
+                "hf_dicke_only": base_src.replace("for f_hi_m, ser_hi in ((25.61, hi_25_mw), (28.95, hi_28_mw)):", "for f_hi_m, ser_hi in ():", 1),
+                "upper_hf_unref_only": base_src.replace("if len(spy_rio_mw) >= min_w_occ:", "if False and len(spy_rio_mw) >= min_w_occ:", 1),
+                "untuned_unit_weights": (
+                    base_src.replace("wt_bm = 1.40 / math.sqrt(float(len(valid_fb_mw)))", "wt_bm = 1.0 / math.sqrt(float(len(valid_fb_mw)))", 1)
+                    .replace("ll_coarse += 0.85 * _bayes_varpro_tw(yv_v2", "ll_coarse += 1.0 * _bayes_varpro_tw(yv_v2", 1)
+                    .replace("ll_coarse += 0.55 * _bayes_varpro_tw(yv_fc", "ll_coarse += 1.0 * _bayes_varpro_tw(yv_fc", 1)
+                    .replace("ll_coarse += 0.85 * _bayes_varpro_tw(yv_rh", "ll_coarse += 1.0 * _bayes_varpro_tw(yv_rh", 1)
+                    .replace("ll_coarse += 1.50 * (ll_sun9 - float(np.max(ll_sun9)))", "ll_coarse += 1.0 * (ll_sun9 - float(np.max(ll_sun9)))", 1)
+                    .replace("ll_coarse += 1.10 * _bayes_varpro_tw(yv_h", "ll_coarse += 1.0 * _bayes_varpro_tw(yv_h", 1)
+                    .replace("ll_coarse += 0.85 * _bayes_varpro_tw(yv_sr", "ll_coarse += 1.0 * _bayes_varpro_tw(yv_sr", 1)
+                ),
+            }
+            t6_rows = []
+            with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.workers)) as pool:
+                for m_name, m_src in ab_defs.items():
+                    mp = ab_dir / f"bf_{m_name}.py"
+                    mp.write_text(m_src, encoding="utf-8")
+                    ab_res = [r for r in pool.map(_solve_ablation_station, [(k, stations1[k], by_nid1[k], m_name, str(mp)) for k in nids1_ge5]) if r is not None]
+                    s_all = summarize_cohort(ab_res, f"table6_{m_name}_all")
+                    s_ho = summarize_cohort([r for r in ab_res if not r["in_dev_42"]], f"table6_{m_name}_holdout")
+                    s_all["holdout_balanced_pct"] = s_ho["balanced_hemisphere_pct"]
+                    t6_rows.append(s_all)
+            extra_tables["table6_ablations"] = t6_rows
+
+            # 4) Four-season e-CALLISTO Equinox/Solstice wideband observatory & HI4PI 21 cm benchmarks
+            obs_path = pathlib.Path(args.observatory_archive)
+            if obs_path.is_file():
+                d_obs = td_p / "observatory"
+                d_obs.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(obs_path, mode="r:xz") as tf:
+                    try:
+                        tf.extractall(d_obs, filter="data")
+                    except TypeError:
+                        tf.extractall(d_obs)
+                c_gt = json.loads((d_obs / "ecallisto" / "callisto_ground_truth.json").read_text(encoding="utf-8"))["seasons"]
+                c_tasks = []
+                for s_tag, s_obj in sorted(c_gt.items()):
+                    s_dir = d_obs / "ecallisto" / s_tag
+                    for site_id, meta in sorted(s_obj["stations"].items()):
+                        wps = [str(s_dir / f"wave_{w:02d}" / f"{site_id}.jsonl") for w in range(1, 10) if (s_dir / f"wave_{w:02d}" / f"{site_id}.jsonl").is_file()]
+                        if len(wps) >= 5:
+                            c_tasks.append((f"{s_tag}:{site_id}", {**meta, "kind": "ecallisto", "in_dev_42": False}, wps))
+                with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.workers)) as pool:
+                    c_rows = [r for r in pool.map(_solve_station, c_tasks) if r["waves"] >= 5]
+                extra_tables["ecallisto_4season_wideband"] = [
+                    summarize_cohort(c_rows, "ecallisto_all_4seasons"),
+                    summarize_cohort([r for r in c_rows if "2026_03_equinox" in r["station_id"]], "ecallisto_march_equinox"),
+                    summarize_cohort([r for r in c_rows if "2026_12_solstice" in r["station_id"]], "ecallisto_december_solstice"),
+                    summarize_cohort([r for r in c_rows if "solstice" in r["station_id"]], "ecallisto_both_solstices"),
+                ]
+                extra_tables["hi4pi_21cm_equinox_solstice"] = _run_hi4pi_21cm_benchmark(d_obs / "hi4pi_21cm" / "hi4pi_obs_192_sphere.npz")
 
     report = {
         "wall_seconds": round(time.time() - t0, 2),
@@ -242,6 +507,7 @@ def main() -> None:
         "pooled_unique_stations": len(set(stations1) | set(stations2)),
         "pooled_captures": int(gt1["total_captures"]) + int(gt2.get("total_captures", 0)),
         "cohorts": cohorts,
+        **({"extended_benchmarks": extra_tables} if extra_tables else {}),
     }
     if args.out:
         pathlib.Path(args.out).write_text(
