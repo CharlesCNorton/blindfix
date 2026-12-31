@@ -195,6 +195,8 @@ def summarize_cohort(rows: list[dict], label: str, n_perm: int = 20000) -> dict:
         "balanced_hemisphere_pct": round(0.5 * (rn + rs), 1) if (nr and sr) else round((rs if sr else rn), 1),
         "fisher_exact_p": (float(f"{fp:.4g}") if fp is not None else None),
         "best_map_km": round(float(np.min(pkm)), 1),
+        "p10_map_km": round(float(np.percentile(pkm, 10)), 1),
+        "p25_map_km": round(float(np.percentile(pkm, 25)), 1),
         "best_mean_km": round(float(np.min(mkm)), 1),
         "p10_mean_km": round(float(np.percentile(mkm, 10)), 1),
         "p25_mean_km": round(float(np.percentile(mkm, 25)), 1),
