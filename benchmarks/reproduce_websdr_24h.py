@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Reproduce the global WebSDR (Tables 4-6), four-season e-CALLISTO equinox/solstice, and HI4PI 21 cm benchmarks."""
+"""Reproduce the global WebSDR (Tables 4-7), multi-site 21-day and four-season e-CALLISTO, multi-site LEO Doppler, and HI4PI 21 cm benchmarks."""
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
 import datetime
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -201,22 +202,31 @@ def summarize_cohort(rows: list[dict], label: str, n_perm: int = 20000) -> dict:
         "median_mean_km": round(float(np.median(mkm)), 1),
         "mean_geodesic_km": round(obs_mean, 1),
     }
-    if len(rows) >= 10:
+    if len(rows) >= 5:
         tla = np.array([r["true_lat_deg"] for r in rows], dtype=np.float64)
         tlo = np.array([r["true_lon_deg"] for r in rows], dtype=np.float64)
         ela = np.array([r["mean_lat_deg"] for r in rows], dtype=np.float64)
         elo = np.array([r["mean_lon_deg"] for r in rows], dtype=np.float64)
         sl1, cl1, lo1 = np.sin(np.radians(tla)), np.cos(np.radians(tla)), np.radians(tlo)
         sl2, cl2, lo2 = np.sin(np.radians(ela)), np.cos(np.radians(ela)), np.radians(elo)
-        rng = np.random.default_rng(42)
-        p_means = np.empty(n_perm, dtype=np.float64)
-        for b in range(n_perm):
-            idx = rng.permutation(len(rows))
-            cz = np.clip(sl1 * sl2[idx] + cl1 * cl2[idx] * np.cos(lo1 - lo2[idx]), -1.0, 1.0)
-            p_means[b] = np.mean(6371.0088 * np.arccos(cz))
+        if len(rows) <= 8:
+            perms = list(itertools.permutations(range(len(rows))))
+            p_means = np.empty(len(perms), dtype=np.float64)
+            for b, perm in enumerate(perms):
+                idx = np.array(perm, dtype=np.int64)
+                cz = np.clip(sl1 * sl2[idx] + cl1 * cl2[idx] * np.cos(lo1 - lo2[idx]), -1.0, 1.0)
+                p_means[b] = np.mean(6371.0088 * np.arccos(cz))
+            p_perm = float(int(np.sum(p_means <= obs_mean + 1e-9))) / float(len(perms))
+        else:
+            rng = np.random.default_rng(42)
+            p_means = np.empty(n_perm, dtype=np.float64)
+            for b in range(n_perm):
+                idx = rng.permutation(len(rows))
+                cz = np.clip(sl1 * sl2[idx] + cl1 * cl2[idx] * np.cos(lo1 - lo2[idx]), -1.0, 1.0)
+                p_means[b] = np.mean(6371.0088 * np.arccos(cz))
+            p_perm = float(1 + int(np.sum(p_means <= obs_mean))) / float(n_perm + 1)
         std_p = float(np.std(p_means))
         z_sigma = (obs_mean - float(np.mean(p_means))) / std_p if std_p > 0.0 else 0.0
-        p_perm = float(1 + int(np.sum(p_means <= obs_mean))) / float(n_perm + 1)
         out["permutation_null_mean_km"] = round(float(np.mean(p_means)), 1)
         out["permutation_z_sigma"] = round(float(z_sigma), 2)
         out["permutation_p"] = float(f"{p_perm:.4g}")
@@ -406,11 +416,14 @@ def main() -> None:
             # 1) Split-half blind quality self-consistency on pooled 182 stations
             with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.workers)) as pool:
                 sh_rows = list(pool.map(_solve_splithalf, [(r, pooled_paths[r["station_id"]]) for r in pooled_ge5]))
-            extra_tables["split_half_blind_vetted"] = [
-                summarize_cohort([r for r in sh_rows if r["split_half_hemi_agree"] and r["split_half_discrepancy_km"] <= 3500.0], "pooled_split_half_le_3500km"),
-                summarize_cohort([r for r in sh_rows if (not r["in_dev_42"]) and r["split_half_hemi_agree"] and r["split_half_discrepancy_km"] <= 3500.0], "holdout_split_half_le_3500km"),
-                summarize_cohort([r for r in sh_rows if r["split_half_hemi_agree"] and r["split_half_discrepancy_km"] <= 1800.0], "pooled_split_half_le_1800km"),
-            ]
+            n_ho_tot = sum(1 for r in sh_rows if not r["in_dev_42"])
+            sh_p35 = summarize_cohort([r for r in sh_rows if r["split_half_hemi_agree"] and r["split_half_discrepancy_km"] <= 3500.0], "pooled_split_half_le_3500km")
+            sh_h35 = summarize_cohort([r for r in sh_rows if (not r["in_dev_42"]) and r["split_half_hemi_agree"] and r["split_half_discrepancy_km"] <= 3500.0], "holdout_split_half_le_3500km")
+            sh_p18 = summarize_cohort([r for r in sh_rows if r["split_half_hemi_agree"] and r["split_half_discrepancy_km"] <= 1800.0], "pooled_split_half_le_1800km")
+            sh_p35["retained_stations"] = f"{sh_p35['n']}/{len(sh_rows)} ({100.0 * sh_p35['n'] / max(1, len(sh_rows)):.1f}%)"
+            sh_h35["retained_stations"] = f"{sh_h35['n']}/{n_ho_tot} ({100.0 * sh_h35['n'] / max(1, n_ho_tot):.1f}%)"
+            sh_p18["retained_stations"] = f"{sh_p18['n']}/{len(sh_rows)} ({100.0 * sh_p18['n'] / max(1, len(sh_rows)):.1f}%)"
+            extra_tables["split_half_blind_vetted"] = [sh_p35, sh_h35, sh_p18]
 
             # 2) Table 4 (4-wave overnight convergence) and Table 5 40-hour (10-13 waves) cohort
             fw_path = pathlib.Path(args.fourwave_archive)
@@ -496,6 +509,49 @@ def main() -> None:
                     summarize_cohort([r for r in c_rows if "2026_12_solstice" in r["station_id"]], "ecallisto_december_solstice"),
                     summarize_cohort([r for r in c_rows if "solstice" in r["station_id"]], "ecallisto_both_solstices"),
                 ]
+                d_c21 = d_obs / "ecallisto_21d_equinox"
+                if (d_c21 / "ground_truth_21d.json").is_file():
+                    gt21 = json.loads((d_c21 / "ground_truth_21d.json").read_text(encoding="utf-8"))["stations"]
+                    c21_tasks = [(sid, {**meta, "kind": "ecallisto_21d", "in_dev_42": False}, [str(d_c21 / f"{sid}.jsonl")]) for sid, meta in sorted(gt21.items())]
+                    with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.workers)) as pool:
+                        c21_rows = list(pool.map(_solve_station, c21_tasks))
+                    extra_tables["ecallisto_21d_equinox_multisite"] = {
+                        "summary": summarize_cohort(c21_rows, "ecallisto_21d_march_equinox_6sites"),
+                        "stations": c21_rows,
+                    }
+                d_leo = d_obs / "leo_hardware_multisite"
+                if (d_leo / "ground_truth_leo.json").is_file():
+                    gt_l = json.loads((d_leo / "ground_truth_leo.json").read_text(encoding="utf-8"))["cases"]
+                    leo_rows = []
+                    empty_hf = d_leo / "_empty_hf.json"
+                    empty_hf.write_text(json.dumps({"ionosphere_epochs": []}), encoding="utf-8")
+                    for cid, cmeta in sorted(gt_l.items()):
+                        c_dir = d_leo / cid
+                        pfs = [str(c_dir / pf) for pf in cmeta["pass_files"]]
+                        tla_l, tlo_l = float(cmeta["true_lat_deg"]), float(cmeta["true_lon_deg"])
+                        sol_l = bf.solve_coldstart_nav(str(empty_hf), pfs, no_satellites=False, no_pilot=True, natural_only=False)
+                        lc_l = sol_l.get("leo_coplanar", {})
+                        entry_l: dict = {
+                            "case_id": cid,
+                            "site": cmeta["site"],
+                            "true_lat_deg": tla_l,
+                            "true_lon_deg": tlo_l,
+                            "used_passes": lc_l.get("used_passes"),
+                            "fitted_h_km": lc_l.get("fitted_h_km"),
+                            "fitted_inc_deg": lc_l.get("fitted_inc_deg"),
+                            "fitted_n_pearls": lc_l.get("fitted_n_pearls"),
+                            "best_abs_lat_deg": lc_l.get("best_abs_lat_deg"),
+                            "abs_lat_err_deg": round(abs(float(lc_l.get("best_abs_lat_deg") or 0.0) - abs(tla_l)), 2),
+                            "rms_hz": lc_l.get("rms_hz"),
+                        }
+                        if cmeta.get("has_colocated_sky") and (c_dir / "colocated_sky.jsonl").is_file():
+                            sol_ls = bf.solve_coldstart_nav(str(c_dir / "colocated_sky.jsonl"), pfs, no_satellites=False, no_pilot=True, natural_only=False)
+                            ela_ls = float(sol_ls["posterior_mean_lat_deg"])
+                            entry_l["with_sky_mean_lat_deg"] = ela_ls
+                            entry_l["with_sky_hemi_ok"] = bool((ela_ls >= 0.0) == (tla_l >= 0.0))
+                            entry_l["with_sky_hemi_prob"] = round(float(sol_ls["hemisphere_probability"]), 4)
+                        leo_rows.append(entry_l)
+                    extra_tables["leo_hardware_multisite"] = leo_rows
                 extra_tables["hi4pi_21cm_equinox_solstice"] = _run_hi4pi_21cm_benchmark(d_obs / "hi4pi_21cm" / "hi4pi_obs_192_sphere.npz")
 
     report = {
