@@ -1187,18 +1187,29 @@ def oblate_rotating_doppler(
     u = u0 + om_u * t
     r_orb = a_bar_m * (1.0 - 0.5 * gam * (3.0 * si2 - 2.0))
 
-    cu, su = np.cos(u), np.sin(u)
     co, so = np.cos(raan_t), np.sin(raan_t)
-    er_x, er_y, er_z = co * cu - so * su * ci, so * cu + co * su * ci, su * si
-    et_x, et_y, et_z = -co * su - so * cu * ci, -so * su + co * cu * ci, cu * si
     if ecc_frozen == 0.0:
+        cu, su = np.cos(u), np.sin(u)
+        er_x, er_y, er_z = co * cu - so * su * ci, so * cu + co * su * ci, su * si
+        et_x, et_y, et_z = -co * su - so * cu * ci, -so * su + co * cu * ci, cu * si
         xs, ys, zs = r_orb * er_x, r_orb * er_y, r_orb * er_z
         vt = r_orb * om_u
         vxs, vys, vzs = vt * et_x - raan_dot * ys, vt * et_y + raan_dot * xs, vt * et_z
     else:
-        r_ef = r_orb * (1.0 - ecc_frozen * su)
-        vr_ef = -r_orb * om_u * ecc_frozen * cu
-        vt_ef = r_orb * om_u * (1.0 + ecc_frozen * su)
+        e_f = float(ecc_frozen)
+        m_anom = u - 0.5 * math.pi
+        ecc_a = m_anom + e_f * np.sin(m_anom)
+        for _ in range(3):
+            ecc_a = ecc_a - (ecc_a - e_f * np.sin(ecc_a) - m_anom) / (1.0 - e_f * np.cos(ecc_a))
+        ce, se = np.cos(ecc_a), np.sin(ecc_a)
+        rt_e = math.sqrt(max(1e-12, 1.0 - e_f * e_f))
+        omc = 1.0 - e_f * ce
+        cu, su = -(rt_e * se) / omc, (ce - e_f) / omc
+        er_x, er_y, er_z = co * cu - so * su * ci, so * cu + co * su * ci, su * si
+        et_x, et_y, et_z = -co * su - so * cu * ci, -so * su + co * cu * ci, cu * si
+        r_ef = r_orb * omc
+        vr_ef = r_orb * e_f * se * (om_u / omc)
+        vt_ef = (r_orb * om_u * rt_e) / omc
         xs, ys, zs = r_ef * er_x, r_ef * er_y, r_ef * er_z
         vxs = vr_ef * er_x + vt_ef * et_x - raan_dot * ys
         vys = vr_ef * er_y + vt_ef * et_y + raan_dot * xs
@@ -4643,7 +4654,6 @@ def solve_coldstart_nav(
                     good_idx = [idx_q for rms_q, idx_q, _ in cl_qual if rms_q <= 85.0]
                     if len(good_idx) < 2:
                         good_idx = [idx_q for _, idx_q, _ in sorted(cl_qual)[:2]]
-                    all_j3_clusters = [(coplanar_clusters[i], int(cl_mins[i][5]), max(9.0, cl_mins[i][1] / max(1, sum(len(x[1]) for x in coplanar_clusters[i][1]) - (4 + len(coplanar_clusters[i][1]))))) for i in sorted(good_idx)[:12]]
                     if len(good_idx) > 6:
                         asc_g = [idx_q for _, idx_q, br_q in sorted(cl_qual) if idx_q in good_idx and br_q == 0]
                         dsc_g = [idx_q for _, idx_q, br_q in sorted(cl_qual) if idx_q in good_idx and br_q == 1]
@@ -4657,6 +4667,7 @@ def solve_coldstart_nav(
                         good_idx = sorted(picked)
                     else:
                         good_idx = sorted(good_idx)
+                    all_j3_clusters = [(coplanar_clusters[i], int(cl_mins[i][5]), max(9.0, cl_mins[i][1] / max(1, sum(len(x[1]) for x in coplanar_clusters[i][1]) - (4 + len(coplanar_clusters[i][1]))))) for i in good_idx]
 
                     coplanar_clusters = [coplanar_clusters[i] for i in good_idx]
                     per_cl_coarse = [per_cl_coarse[i] for i in good_idx]
@@ -4816,20 +4827,22 @@ def solve_coldstart_nav(
                             max_nfev=65,
                         )
                         x_c0 = s_c0.x
+                        x_n_init = np.array([float(x_c0[0]), float(x_c0[1]) + 2.0 * e_j3_true * math.cos(float(x_c0[1])), *x_c0[2:]])
                         s_cn = solve_nls(
                             lambda p: _j3_sk_res(p, +1.0, e_j3_true),
-                            x_c0.copy(),
-                            [float(x_c0[0]) - 0.3, float(x_c0[1]) - 0.5, *([-0.018] * m_ex_j), max(360.0, h_base_j3 - 45.0)],
-                            [float(x_c0[0]) + 0.3, float(x_c0[1]) + 0.5, *([+0.018] * m_ex_j), min(1650.0, h_base_j3 + 45.0)],
-                            max_nfev=65,
+                            x_n_init,
+                            [float(x_n_init[0]) - 0.3, float(x_n_init[1]) - 0.5, *([-0.018] * m_ex_j), max(360.0, h_base_j3 - 45.0)],
+                            [float(x_n_init[0]) + 0.3, float(x_n_init[1]) + 0.5, *([+0.018] * m_ex_j), min(1650.0, h_base_j3 + 45.0)],
+                            max_nfev=200,
                         )
-                        x_s_init = np.array([float(x_c0[0]) + math.pi, float(x_c0[1]) + math.pi, *x_c0[2:]])
+                        u_s0 = float(x_c0[1]) + math.pi
+                        x_s_init = np.array([float(x_c0[0]) + math.pi, u_s0 + 2.0 * e_j3_true * math.cos(u_s0), *x_c0[2:]])
                         s_cs = solve_nls(
                             lambda p: _j3_sk_res(p, -1.0, e_j3_true),
                             x_s_init,
                             [float(x_s_init[0]) - 0.3, float(x_s_init[1]) - 0.5, *([-0.018] * m_ex_j), max(360.0, h_base_j3 - 45.0)],
                             [float(x_s_init[0]) + 0.3, float(x_s_init[1]) + 0.5, *([+0.018] * m_ex_j), min(1650.0, h_base_j3 + 45.0)],
-                            max_nfev=65,
+                            max_nfev=200,
                         )
                         chi_0_tot += float(np.sum(s_c0.fun ** 2))
                         chi_n_tot += float(np.sum(s_cn.fun ** 2))
